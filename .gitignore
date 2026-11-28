@@ -1,0 +1,74 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+
+# Environment variables & secrets
+.env
+.env.*
+.env.example
+!.env.sample
+!.env.template
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.secret
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+.pnpm-debug.log*
+
+# Runtime data & process files
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Test coverage & build output
+coverage/
+.nyc_output/
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Caches & REPL history
+.cache/
+.eslintcache
+.npm
+.node_repl_history
+
+# Temporary files, local uploads & database dumps
+tmp/
+temp/
+uploads/
+dump/
+*.tmp
+*.bak
+*.dump
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+Desktop.ini

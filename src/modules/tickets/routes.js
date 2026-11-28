@@ -1,0 +1,61 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import { Checkin, Order, OrderItem, Ticket } from '../../models/index.js';
+import { hasRole, requireAuth } from '../../shared/auth.js';
+import { AppError } from '../../shared/errors.js';
+
+export const ticketsRouter = Router();
+const ticketNo = () => `TKT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+const qrToken = () => crypto.randomBytes(32).toString('base64url');
+const canManageEvent = (req, eventId) => hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId) || hasRole(req, 'OWNER');
+
+async function loadTicketForAccess(req, ticketId, includeToken = false) {
+  const query = Ticket.findById(ticketId);
+  if (includeToken) query.select('+qrToken');
+  const ticket = await query;
+  if (!ticket) throw new AppError('Ticket not found', 404);
+  if (!canManageEvent(req, ticket.eventId) && String(ticket.userId) !== String(req.user.id)) throw new AppError('Insufficient permission', 403);
+  return ticket;
+}
+
+ticketsRouter.post('/tickets', requireAuth, async (req, res, next) => {
+  try {
+    const item = await OrderItem.findById(req.body.orderItemId);
+    if (!item || item.type !== 'TICKET') throw new AppError('Paid ticket order item not found', 404);
+    if (!canManageEvent(req, item.eventId)) throw new AppError('Insufficient permission', 403);
+    const order = await Order.findById(item.orderId);
+    if (!order || order.status !== 'PAID') throw new AppError('Tickets can be issued only for paid orders', 422);
+    if (await Ticket.exists({ orderItemId: item.id })) throw new AppError('A ticket already exists for this order item', 409);
+    const ticket = await Ticket.create({ ticketNo: ticketNo(), qrToken: qrToken(), eventId: item.eventId, userId: order.userId, orderItemId: item.id });
+    res.status(201).json({ id: ticket.id, ticketNo: ticket.ticketNo, eventId: ticket.eventId, userId: ticket.userId, orderItemId: ticket.orderItemId, status: ticket.status });
+  } catch (error) { next(error); }
+});
+ticketsRouter.get('/tickets/:ticketId', requireAuth, async (req, res, next) => {
+  try { res.json(await loadTicketForAccess(req, req.params.ticketId)); } catch (error) { next(error); }
+});
+ticketsRouter.get('/tickets/:ticketId/qr', requireAuth, async (req, res, next) => {
+  try { const ticket = await loadTicketForAccess(req, req.params.ticketId, true); res.json({ ticketId: ticket.id, ticketNo: ticket.ticketNo, qrToken: ticket.qrToken, status: ticket.status }); } catch (error) { next(error); }
+});
+async function checkInTicket(req, ticket, metadata) {
+  if (!canManageEvent(req, ticket.eventId)) throw new AppError('Insufficient permission', 403);
+  if (ticket.status !== 'VALID') throw new AppError('Ticket is not valid for check-in', 422);
+  if (await Checkin.exists({ ticketId: ticket.id })) throw new AppError('Ticket has already been checked in', 409);
+  const checkin = await Checkin.create({ ticketId: ticket.id, eventId: ticket.eventId, checkedInBy: req.user.id, metadata });
+  ticket.status = 'USED'; await ticket.save();
+  return checkin;
+}
+ticketsRouter.post('/tickets/:ticketId/checkin', requireAuth, async (req, res, next) => {
+  try { const ticket = await Ticket.findById(req.params.ticketId); if (!ticket) throw new AppError('Ticket not found', 404); res.status(201).json(await checkInTicket(req, ticket, req.body.metadata)); } catch (error) { next(error); }
+});
+ticketsRouter.get('/events/:eventId/tickets', requireAuth, async (req, res, next) => {
+  try { if (!canManageEvent(req, req.params.eventId)) throw new AppError('Insufficient permission', 403); res.json(await Ticket.find({ eventId: req.params.eventId })); } catch (error) { next(error); }
+});
+ticketsRouter.get('/events/:eventId/checkins', requireAuth, async (req, res, next) => {
+  try { if (!canManageEvent(req, req.params.eventId)) throw new AppError('Insufficient permission', 403); res.json(await Checkin.find({ eventId: req.params.eventId }).populate('ticketId', 'ticketNo userId').populate('checkedInBy', 'name email')); } catch (error) { next(error); }
+});
+ticketsRouter.post('/events/:eventId/checkins', requireAuth, async (req, res, next) => {
+  try { const ticket = await Ticket.findOne({ _id: req.body.ticketId, eventId: req.params.eventId }); if (!ticket) throw new AppError('Ticket not found for event', 404); res.status(201).json(await checkInTicket(req, ticket, req.body.metadata)); } catch (error) { next(error); }
+});
+ticketsRouter.post('/events/:eventId/checkins/scan', requireAuth, async (req, res, next) => {
+  try { if (!req.body.qrToken) throw new AppError('qrToken is required', 422); const ticket = await Ticket.findOne({ eventId: req.params.eventId, qrToken: req.body.qrToken }).select('+qrToken'); if (!ticket) throw new AppError('Invalid ticket QR code', 404); res.status(201).json(await checkInTicket(req, ticket, req.body.metadata)); } catch (error) { next(error); }
+});
