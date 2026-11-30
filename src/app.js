@@ -8,6 +8,7 @@ import { errorHandler, notFoundHandler } from './shared/errors.js';
 import { env } from './config/env.js';
 
 export const app = express();
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors({ origin(origin, callback) { if (!origin || env.nodeEnv !== 'production' || env.allowedOrigins.includes(origin)) return callback(null, true); return callback(new Error('Origin not allowed by CORS')); } }));
 app.use(express.json({ limit: '1mb' }));
