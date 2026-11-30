@@ -3,8 +3,14 @@ import { connectDatabase } from './config/database.js';
 import { env, validateEnv } from './config/env.js';
 import './models/index.js';
 
-(async () => {
-  validateEnv();
-  await connectDatabase();
-  app.listen(env.port, () => console.log(`API listening on port ${env.port}`));
-})();
+validateEnv();
+
+app.listen(env.port, () => {
+  console.log(`API listening on port ${env.port}`);
+  connectDatabase()
+    .then(() => console.log('Database connected'))
+    .catch((err) => {
+      console.error('Database connection failed:', err);
+      process.exit(1);
+    });
+});
