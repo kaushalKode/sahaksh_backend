@@ -1,8 +1,12 @@
-import mongoose from 'mongoose';
-import { env } from './env.js';
+import { PrismaClient } from '@prisma/client';
+
+export const prisma = new PrismaClient();
 
 export async function connectDatabase() {
-  mongoose.set('strictQuery', true);
-  await mongoose.connect(env.mongoUri);
-  return mongoose.connection;
+  await prisma.$connect();
+  return prisma;
+}
+
+export async function disconnectDatabase() {
+  await prisma.$disconnect();
 }

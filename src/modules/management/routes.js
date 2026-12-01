@@ -12,76 +12,113 @@ managementRouter.post('/organizations', requireAuth, async (req, res, next) => {
     const { eventId, orgAdminUserId } = req.body;
     if (!eventId || !orgAdminUserId) throw new AppError('eventId and orgAdminUserId are required', 422);
     if (!hasRole(req, 'OWNER') && !eventAdmin(req, eventId)) throw new AppError('Owner or assigned event admin permission is required', 403);
-    if (!hasRole(req, 'OWNER') && String(orgAdminUserId) === String(req.user.id)) throw new AppError('Event admins must designate a separate organization admin user', 422);
-    const [event, orgAdmin, orgAdminRole] = await Promise.all([Event.findById(eventId), User.findById(orgAdminUserId), Role.findOne({ code: 'ORG_ADMIN' })]);
+    if (!hasRole(req, 'OWNER') && orgAdminUserId === req.user.id) throw new AppError('Event admins must designate a separate organization admin user', 422);
+
+    const [event, orgAdmin, orgAdminRole] = await Promise.all([
+      Event.findUnique({ where: { id: eventId } }),
+      User.findUnique({ where: { id: orgAdminUserId } }),
+      Role.findUnique({ where: { code: 'ORG_ADMIN' } }),
+    ]);
     if (!event) throw new AppError('Event not found', 404);
     if (!orgAdmin || orgAdmin.status !== 'ACTIVE') throw new AppError('Active organization admin user not found', 404);
     if (!orgAdminRole) throw new AppError('System roles have not been seeded', 503);
-    const organization = await Organization.create(pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']));
-    let eventOrganization;
-    let orgAdminAssignment;
-    let membership;
+
+    const organization = await Organization.create({ data: pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']) });
+    let eventOrganization, orgAdminAssignment, membership;
     try {
-      eventOrganization = await EventOrganization.create({ eventId: event.id, organizationId: organization.id, status: 'PENDING' });
-      orgAdminAssignment = await UserRole.create({ userId: orgAdmin.id, roleId: orgAdminRole.id, scopeType: 'ORGANIZATION', scopeId: organization.id });
-      membership = await OrganizationMember.create({ organizationId: organization.id, userId: orgAdmin.id, status: 'ACTIVE' });
-      await AuditLog.create({ actorUserId: req.user.id, entityType: 'Organization', entityId: organization.id, action: 'ORGANIZATION_CREATED', afterJson: { organization: organization.toObject(), eventOrganization: eventOrganization.toObject(), orgAdminAssignment: orgAdminAssignment.toObject(), membership: membership.toObject() } });
+      eventOrganization = await EventOrganization.create({ data: { eventId: event.id, organizationId: organization.id, status: 'PENDING' } });
+      orgAdminAssignment = await UserRole.create({ data: { userId: orgAdmin.id, roleId: orgAdminRole.id, scopeType: 'ORGANIZATION', scopeId: organization.id } });
+      membership = await OrganizationMember.create({ data: { organizationId: organization.id, userId: orgAdmin.id, status: 'ACTIVE' } });
+      await AuditLog.create({ data: { actorUserId: req.user.id, entityType: 'Organization', entityId: organization.id, action: 'ORGANIZATION_CREATED', afterJson: { organization, eventOrganization, orgAdminAssignment, membership } } });
       res.status(201).json({ organization, eventOrganization, orgAdminAssignment, membership });
     } catch (error) {
-      if (membership) await membership.deleteOne();
-      if (orgAdminAssignment) await orgAdminAssignment.deleteOne();
-      if (eventOrganization) await eventOrganization.deleteOne();
-      await organization.deleteOne();
+      if (membership) await OrganizationMember.delete({ where: { id: membership.id } }).catch(() => {});
+      if (orgAdminAssignment) await UserRole.delete({ where: { id: orgAdminAssignment.id } }).catch(() => {});
+      if (eventOrganization) await EventOrganization.delete({ where: { id: eventOrganization.id } }).catch(() => {});
+      await Organization.delete({ where: { id: organization.id } }).catch(() => {});
       throw error;
     }
   } catch (error) { next(error); }
 });
+
 managementRouter.post('/events', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
-  try { res.status(201).json(await Event.create({ ...req.body, createdBy: req.user.id })); } catch (error) { next(error); }
+  try {
+    const { venue, ...rest } = req.body;
+    res.status(201).json(await Event.create({
+      data: {
+        ...rest,
+        createdBy: req.user.id,
+        venueName: venue?.name,
+        venueAddress: venue?.address,
+        venueCity: venue?.city,
+      },
+    }));
+  } catch (error) { next(error); }
 });
+
 managementRouter.patch('/events/:eventId', requireAuth, async (req, res, next) => {
   try {
     if (!eventAdmin(req, req.params.eventId) && !hasRole(req, 'OWNER')) throw new AppError('Insufficient permission', 403);
-    const event = await Event.findByIdAndUpdate(req.params.eventId, pick(req.body, ['name', 'slug', 'type', 'description', 'status', 'startAt', 'endAt', 'venue', 'registrationStart', 'registrationEnd']), { new: true, runValidators: true });
+    const allowed = ['name', 'slug', 'type', 'description', 'status', 'startAt', 'endAt', 'registrationStart', 'registrationEnd'];
+    const data = pick(req.body, allowed);
+    if (req.body.venue) {
+      data.venueName = req.body.venue.name;
+      data.venueAddress = req.body.venue.address;
+      data.venueCity = req.body.venue.city;
+    }
+    const event = await Event.update({ where: { id: req.params.eventId }, data });
     if (!event) throw new AppError('Event not found', 404);
     res.json(event);
   } catch (error) { next(error); }
 });
+
 managementRouter.post('/events/:eventId/organizations', requireAuth, async (req, res, next) => {
   try {
     if (!eventAdmin(req, req.params.eventId) && !hasRole(req, 'OWNER')) throw new AppError('Insufficient permission', 403);
-    const organization = await Organization.findById(req.body.organizationId);
+    const organization = await Organization.findUnique({ where: { id: req.body.organizationId } });
     if (!organization) throw new AppError('Organization not found', 404);
-    res.status(201).json(await EventOrganization.create({ eventId: req.params.eventId, organizationId: organization.id, status: req.body.status ?? 'PENDING' }));
+    res.status(201).json(await EventOrganization.create({
+      data: { eventId: req.params.eventId, organizationId: organization.id, status: req.body.status ?? 'PENDING' },
+    }));
   } catch (error) { next(error); }
 });
+
 managementRouter.patch('/events/:eventId/organizations/:eventOrganizationId/commission-config', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
   try {
     const allowed = ['commissionParticipantAmount', 'commissionVisitorAmount', 'status'];
-    const update = pick(req.body, allowed);
-    if (!Object.keys(update).length) throw new AppError('Commission configuration is required', 422);
-    const eventOrganization = await EventOrganization.findOneAndUpdate({ _id: req.params.eventOrganizationId, eventId: req.params.eventId }, update, { new: true, runValidators: true });
+    const data = pick(req.body, allowed);
+    if (!Object.keys(data).length) throw new AppError('Commission configuration is required', 422);
+    const eventOrganization = await EventOrganization.update({
+      where: { id: req.params.eventOrganizationId },
+      data,
+    });
     if (!eventOrganization) throw new AppError('Event organization not found', 404);
-    await AuditLog.create({ actorUserId: req.user.id, entityType: 'EventOrganization', entityId: eventOrganization.id, action: 'COMMISSION_CONFIGURATION_UPDATED', afterJson: eventOrganization.toObject() });
+    await AuditLog.create({ data: { actorUserId: req.user.id, entityType: 'EventOrganization', entityId: eventOrganization.id, action: 'COMMISSION_CONFIGURATION_UPDATED', afterJson: eventOrganization } });
     res.json(eventOrganization);
   } catch (error) { next(error); }
 });
+
 managementRouter.post('/events/:eventId/competitions', requireAuth, async (req, res, next) => {
   try {
     if (!eventAdmin(req, req.params.eventId) && !hasRole(req, 'OWNER')) throw new AppError('Insufficient permission', 403);
-    res.status(201).json(await Competition.create({ ...req.body, eventId: req.params.eventId }));
+    res.status(201).json(await Competition.create({ data: { ...req.body, eventId: req.params.eventId } }));
   } catch (error) { next(error); }
 });
+
 managementRouter.post('/events/:eventId/admins', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
   try {
-    const event = await Event.findById(req.params.eventId);
+    const event = await Event.findUnique({ where: { id: req.params.eventId } });
     if (!event) throw new AppError('Event not found', 404);
-    const user = await User.findById(req.body.userId);
+    const user = await User.findUnique({ where: { id: req.body.userId } });
     if (!user || user.status !== 'ACTIVE') throw new AppError('Active user not found', 404);
-    const role = await Role.findOne({ code: 'EVENT_ADMIN' });
+    const role = await Role.findUnique({ where: { code: 'EVENT_ADMIN' } });
     if (!role) throw new AppError('System roles have not been seeded', 503);
-    const assignment = await UserRole.findOneAndUpdate({ userId: user.id, roleId: role.id, scopeType: 'EVENT', scopeId: event.id }, { $setOnInsert: { userId: user.id, roleId: role.id, scopeType: 'EVENT', scopeId: event.id } }, { upsert: true, new: true });
-    await AuditLog.create({ actorUserId: req.user.id, entityType: 'UserRole', entityId: assignment.id, action: 'EVENT_ADMIN_ASSIGNED', afterJson: assignment.toObject() });
+    const assignment = await UserRole.upsert({
+      where: { userId_roleId_scopeType_scopeId: { userId: user.id, roleId: role.id, scopeType: 'EVENT', scopeId: event.id } },
+      create: { userId: user.id, roleId: role.id, scopeType: 'EVENT', scopeId: event.id },
+      update: {},
+    });
+    await AuditLog.create({ data: { actorUserId: req.user.id, entityType: 'UserRole', entityId: assignment.id, action: 'EVENT_ADMIN_ASSIGNED', afterJson: assignment } });
     res.status(201).json(assignment);
   } catch (error) { next(error); }
 });

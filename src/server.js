@@ -1,7 +1,6 @@
 import { app } from './app.js';
 import { connectDatabase } from './config/database.js';
 import { env, validateEnv } from './config/env.js';
-import './models/index.js';
 
 validateEnv();
 

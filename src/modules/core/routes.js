@@ -1,5 +1,9 @@
 import { Router } from 'express';
-import { Category, Commission, Competition, Event, EventOrganization, EventRegistration, Order, Organization, OrganizationMember, Participant, Payment, Refund, RegistrationCompetition, Result, User, Vote } from '../../models/index.js';
+import {
+  Category, Commission, Competition, Event, EventOrganization, EventRegistration,
+  Order, Organization, OrganizationMember, Participant, Payment, Refund,
+  RegistrationCompetition, Result, User, Vote,
+} from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 
@@ -10,61 +14,429 @@ const orgManager = (req, organizationId) => isOwner(req) || hasRole(req, 'ORG_AD
 const mustEventManager = (req, eventId) => { if (!eventManager(req, eventId)) throw new AppError('Insufficient permission', 403); };
 const mustOrgManager = (req, organizationId) => { if (!orgManager(req, organizationId)) throw new AppError('Insufficient permission', 403); };
 const pick = (body, fields) => Object.fromEntries(Object.entries(body).filter(([key]) => fields.includes(key)));
+
 async function mustParticipantAccess(req, participantId) {
-  const participant = await Participant.findById(participantId);
+  const participant = await Participant.findUnique({ where: { id: participantId } });
   if (!participant) throw new AppError('Participant not found', 404);
-  if (!isOwner(req) && String(participant.userId) !== String(req.user.id)) throw new AppError('Insufficient permission', 403);
+  if (!isOwner(req) && participant.userId !== req.user.id) throw new AppError('Insufficient permission', 403);
   return participant;
 }
 
 coreRouter.patch('/users/me', requireAuth, async (req, res, next) => {
   try {
-    const allowed = ['name', 'phone']; const update = Object.fromEntries(Object.entries(req.body).filter(([key]) => allowed.includes(key)));
-    const user = await User.findByIdAndUpdate(req.user.id, update, { new: true, runValidators: true });
+    const allowed = ['name', 'phone'];
+    const data = Object.fromEntries(Object.entries(req.body).filter(([key]) => allowed.includes(key)));
+    const user = await User.update({ where: { id: req.user.id }, data });
     res.json({ id: user.id, name: user.name, email: user.email, phone: user.phone });
   } catch (error) { next(error); }
 });
 
-coreRouter.get('/organizations', requireAuth, async (req, res, next) => { try {
-  const filter = isOwner(req) ? {} : { _id: { $in: (await OrganizationMember.find({ userId: req.user.id, status: 'ACTIVE' }).distinct('organizationId')) } };
-  res.json(await Organization.find(filter));
-} catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const organization = await Organization.findById(req.params.organizationId); if (!organization) throw new AppError('Organization not found', 404); res.json(organization); } catch (error) { next(error); } });
-coreRouter.patch('/organizations/:organizationId', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const organization = await Organization.findByIdAndUpdate(req.params.organizationId, pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']), { new: true, runValidators: true }); if (!organization) throw new AppError('Organization not found', 404); res.json(organization); } catch (error) { next(error); } });
-coreRouter.post('/organizations/:organizationId/members', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const user = await User.findById(req.body.userId); if (!user) throw new AppError('User not found', 404); res.status(201).json(await OrganizationMember.create({ organizationId: req.params.organizationId, userId: user.id })); } catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId/members', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); res.json(await OrganizationMember.find({ organizationId: req.params.organizationId }).populate('userId', 'name email phone status')); } catch (error) { next(error); } });
-coreRouter.patch('/organizations/:organizationId/members/:memberId', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const member = await OrganizationMember.findOneAndUpdate({ _id: req.params.memberId, organizationId: req.params.organizationId }, { status: req.body.status }, { new: true, runValidators: true }); if (!member) throw new AppError('Member not found', 404); res.json(member); } catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId/events', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); res.json(await EventOrganization.find({ organizationId: req.params.organizationId }).populate('eventId')); } catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId/participants', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const eoIds = await EventOrganization.find({ organizationId: req.params.organizationId }).distinct('_id'); res.json(await EventRegistration.find({ eventOrganizationId: { $in: eoIds } }).populate('participantId').populate('eventId', 'name slug')); } catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId/commissions', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const eoIds = await EventOrganization.find({ organizationId: req.params.organizationId }).distinct('_id'); res.json(await Commission.find({ eventOrganizationId: { $in: eoIds } })); } catch (error) { next(error); } });
-coreRouter.get('/organizations/:organizationId/analytics', requireAuth, async (req, res, next) => { try { mustOrgManager(req, req.params.organizationId); const eoIds = await EventOrganization.find({ organizationId: req.params.organizationId }).distinct('_id'); const registrations = await EventRegistration.find({ eventOrganizationId: { $in: eoIds } }); const entryCount = await RegistrationCompetition.countDocuments({ eventRegistrationId: { $in: registrations.map((registration) => registration.id) } }); const commissions = await Commission.find({ eventOrganizationId: { $in: eoIds } }); res.json({ participants: registrations.length, competitionEntries: entryCount, commission: commissions.reduce((sum, commission) => sum + commission.commissionAmount, 0), settledCommission: commissions.filter((commission) => commission.status === 'SETTLED').reduce((sum, commission) => sum + commission.commissionAmount, 0) }); } catch (error) { next(error); } });
+// --- Organizations ---
+coreRouter.get('/organizations', requireAuth, async (req, res, next) => {
+  try {
+    if (isOwner(req)) {
+      res.json(await Organization.findMany());
+    } else {
+      const memberships = await OrganizationMember.findMany({ where: { userId: req.user.id, status: 'ACTIVE' }, select: { organizationId: true } });
+      const orgIds = memberships.map((m) => m.organizationId);
+      res.json(await Organization.findMany({ where: { id: { in: orgIds } } }));
+    }
+  } catch (error) { next(error); }
+});
 
-coreRouter.get('/events', requireAuth, async (req, res, next) => { try { const filter = isOwner(req) ? {} : { _id: { $in: req.roles.filter((role) => role.scopeType === 'EVENT').map((role) => role.scopeId) } }; res.json(await Event.find(filter)); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const event = await Event.findById(req.params.eventId); if (!event) throw new AppError('Event not found', 404); res.json(event); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/organizations', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); res.json(await EventOrganization.find({ eventId: req.params.eventId }).populate('organizationId')); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/competitions', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); res.json(await Competition.find({ eventId: req.params.eventId })); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/registrations', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); res.json(await EventRegistration.find({ eventId: req.params.eventId }).populate('participantId').populate('eventOrganizationId')); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/orders', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); res.json(await Order.find({ eventId: req.params.eventId })); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/payments', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const orderIds = await Order.find({ eventId: req.params.eventId }).distinct('_id'); res.json(await Payment.find({ orderId: { $in: orderIds } })); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/refunds', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); res.json(await Refund.find({ eventId: req.params.eventId })); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/commissions', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const eoIds = await EventOrganization.find({ eventId: req.params.eventId }).distinct('_id'); res.json(await Commission.find({ eventOrganizationId: { $in: eoIds } })); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/analytics', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const [organizations, registrations, competitions, orders, refunds, supports, liveVotes] = await Promise.all([EventOrganization.countDocuments({ eventId: req.params.eventId }), EventRegistration.countDocuments({ eventId: req.params.eventId }), Competition.countDocuments({ eventId: req.params.eventId }), Order.find({ eventId: req.params.eventId }), Refund.aggregate([{ $match: { eventId: (await Event.findById(req.params.eventId))._id, status: 'COMPLETED' } }, { $group: { _id: null, total: { $sum: '$amount' } } }]), Vote.countDocuments({ eventId: req.params.eventId, voteType: 'PRE_EVENT_SUPPORT' }), Vote.countDocuments({ eventId: req.params.eventId, voteType: 'LIVE_SCORE' })]); res.json({ organizations, registrations, competitions, paidOrders: orders.filter((order) => order.status === 'PAID').length, revenue: orders.filter((order) => order.status === 'PAID').reduce((sum, order) => sum + order.total, 0), refunds: refunds[0]?.total ?? 0, preEventSupports: supports, liveVotes }); } catch (error) { next(error); } });
+coreRouter.get('/organizations/:organizationId', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const organization = await Organization.findUnique({ where: { id: req.params.organizationId } });
+    if (!organization) throw new AppError('Organization not found', 404);
+    res.json(organization);
+  } catch (error) { next(error); }
+});
 
-coreRouter.post('/participants', requireAuth, async (req, res, next) => { try { const userId = isOwner(req) && req.body.userId ? req.body.userId : req.user.id; const exists = await Participant.findOne({ userId }); if (exists) throw new AppError('Participant profile already exists', 409); res.status(201).json(await Participant.create({ ...req.body, userId })); } catch (error) { next(error); } });
-coreRouter.get('/participants/:participantId', requireAuth, async (req, res, next) => { try { res.json(await mustParticipantAccess(req, req.params.participantId)); } catch (error) { next(error); } });
-coreRouter.patch('/participants/:participantId', requireAuth, async (req, res, next) => { try { const participant = await mustParticipantAccess(req, req.params.participantId); res.json(await Participant.findByIdAndUpdate(participant.id, pick(req.body, ['displayName', 'dateOfBirth', 'gender', 'emergencyContact', 'profile']), { new: true, runValidators: true })); } catch (error) { next(error); } });
-coreRouter.get('/participants/:participantId/events', requireAuth, async (req, res, next) => { try { const participant = await mustParticipantAccess(req, req.params.participantId); res.json(await EventRegistration.find({ participantId: participant.id }).populate('eventId')); } catch (error) { next(error); } });
-coreRouter.get('/participants/:participantId/competitions', requireAuth, async (req, res, next) => { try { const participant = await mustParticipantAccess(req, req.params.participantId); const registrations = await EventRegistration.find({ participantId: participant.id }); res.json(await RegistrationCompetition.find({ eventRegistrationId: { $in: registrations.map((r) => r.id) } }).populate('competitionId').populate('categoryId')); } catch (error) { next(error); } });
-coreRouter.get('/participants/:participantId/results', requireAuth, async (req, res, next) => { try { const participant = await mustParticipantAccess(req, req.params.participantId); const registrations = await EventRegistration.find({ participantId: participant.id }); const entryIds = await RegistrationCompetition.find({ eventRegistrationId: { $in: registrations.map((r) => r.id) } }).distinct('_id'); res.json(await Result.find({ registrationCompetitionId: { $in: entryIds } })); } catch (error) { next(error); } });
+coreRouter.patch('/organizations/:organizationId', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const organization = await Organization.update({
+      where: { id: req.params.organizationId },
+      data: pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']),
+    });
+    if (!organization) throw new AppError('Organization not found', 404);
+    res.json(organization);
+  } catch (error) { next(error); }
+});
 
-coreRouter.get('/competitions/:competitionId', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); res.json(competition); } catch (error) { next(error); } });
-coreRouter.patch('/competitions/:competitionId', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); res.json(await Competition.findByIdAndUpdate(competition.id, pick(req.body, ['name', 'slug', 'type', 'rules', 'votingEnabled', 'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt', 'liveVoteMin', 'liveVoteMax', 'status']), { new: true, runValidators: true })); } catch (error) { next(error); } });
-coreRouter.delete('/competitions/:competitionId', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); await competition.deleteOne(); res.status(204).send(); } catch (error) { next(error); } });
-coreRouter.get('/competitions/:competitionId/registrations', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); res.json(await RegistrationCompetition.find({ competitionId: competition.id }).populate({ path: 'eventRegistrationId', populate: { path: 'participantId' } }).populate('categoryId')); } catch (error) { next(error); } });
-coreRouter.get('/competitions/:competitionId/results', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); const ids = await RegistrationCompetition.find({ competitionId: competition.id }).distinct('_id'); res.json(await Result.find({ registrationCompetitionId: { $in: ids } })); } catch (error) { next(error); } });
-coreRouter.get('/competitions/:competitionId/votes', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); const [supports, liveScores] = await Promise.all([Vote.aggregate([{ $match: { competitionId: competition._id, voteType: 'PRE_EVENT_SUPPORT' } }, { $group: { _id: '$participantId', supports: { $sum: 1 } } }]), Vote.aggregate([{ $match: { competitionId: competition._id, voteType: 'LIVE_SCORE' } }, { $group: { _id: '$competitionId', average: { $avg: '$voteValue' }, votes: { $sum: 1 } } }])]); res.json({ supports, liveAudienceScores: liveScores }); } catch (error) { next(error); } });
-coreRouter.get('/competitions/:competitionId/leaderboard', requireAuth, async (req, res, next) => { try { const competition = await Competition.findById(req.params.competitionId); if (!competition) throw new AppError('Competition not found', 404); mustEventManager(req, competition.eventId); const entries = await RegistrationCompetition.find({ competitionId: competition.id }); const results = await Result.find({ registrationCompetitionId: { $in: entries.map((entry) => entry.id) }, status: { $ne: 'VOID' } }).sort({ rank: 1, score: -1 }); res.json(results); } catch (error) { next(error); } });
-coreRouter.post('/events/:eventId/categories', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const competition = await Competition.findOne({ _id: req.body.competitionId, eventId: req.params.eventId }); if (!competition) throw new AppError('Competition not found', 404); res.status(201).json(await Category.create(req.body)); } catch (error) { next(error); } });
-coreRouter.get('/events/:eventId/categories', requireAuth, async (req, res, next) => { try { mustEventManager(req, req.params.eventId); const competitionIds = await Competition.find({ eventId: req.params.eventId }).distinct('_id'); res.json(await Category.find({ competitionId: { $in: competitionIds } })); } catch (error) { next(error); } });
-coreRouter.patch('/categories/:categoryId', requireAuth, async (req, res, next) => { try { const category = await Category.findById(req.params.categoryId).populate('competitionId'); if (!category) throw new AppError('Category not found', 404); mustEventManager(req, category.competitionId.eventId); res.json(await Category.findByIdAndUpdate(category.id, pick(req.body, ['name', 'code', 'rules', 'sortOrder']), { new: true, runValidators: true })); } catch (error) { next(error); } });
-coreRouter.delete('/categories/:categoryId', requireAuth, async (req, res, next) => { try { const category = await Category.findById(req.params.categoryId).populate('competitionId'); if (!category) throw new AppError('Category not found', 404); mustEventManager(req, category.competitionId.eventId); await category.deleteOne(); res.status(204).send(); } catch (error) { next(error); } });
+coreRouter.post('/organizations/:organizationId/members', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const user = await User.findUnique({ where: { id: req.body.userId } });
+    if (!user) throw new AppError('User not found', 404);
+    res.status(201).json(await OrganizationMember.create({ data: { organizationId: req.params.organizationId, userId: user.id } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/organizations/:organizationId/members', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    res.json(await OrganizationMember.findMany({
+      where: { organizationId: req.params.organizationId },
+      include: { user: { select: { id: true, name: true, email: true, phone: true, status: true } } },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.patch('/organizations/:organizationId/members/:memberId', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const member = await OrganizationMember.update({
+      where: { id: req.params.memberId },
+      data: { status: req.body.status },
+    });
+    if (!member) throw new AppError('Member not found', 404);
+    res.json(member);
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/organizations/:organizationId/events', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    res.json(await EventOrganization.findMany({
+      where: { organizationId: req.params.organizationId },
+      include: { event: true },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/organizations/:organizationId/participants', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const eoIds = await EventOrganization.findMany({
+      where: { organizationId: req.params.organizationId },
+      select: { id: true },
+    }).then((rows) => rows.map((r) => r.id));
+    res.json(await EventRegistration.findMany({
+      where: { eventOrganizationId: { in: eoIds } },
+      include: { participant: true, event: { select: { id: true, name: true, slug: true } } },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/organizations/:organizationId/commissions', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const eoIds = await EventOrganization.findMany({
+      where: { organizationId: req.params.organizationId },
+      select: { id: true },
+    }).then((rows) => rows.map((r) => r.id));
+    res.json(await Commission.findMany({ where: { eventOrganizationId: { in: eoIds } } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/organizations/:organizationId/analytics', requireAuth, async (req, res, next) => {
+  try {
+    mustOrgManager(req, req.params.organizationId);
+    const eoIds = await EventOrganization.findMany({
+      where: { organizationId: req.params.organizationId },
+      select: { id: true },
+    }).then((rows) => rows.map((r) => r.id));
+    const registrations = await EventRegistration.findMany({ where: { eventOrganizationId: { in: eoIds } } });
+    const entryCount = await RegistrationCompetition.count({
+      where: { eventRegistrationId: { in: registrations.map((r) => r.id) } },
+    });
+    const commissions = await Commission.findMany({ where: { eventOrganizationId: { in: eoIds } } });
+    res.json({
+      participants: registrations.length,
+      competitionEntries: entryCount,
+      commission: commissions.reduce((sum, c) => sum + c.commissionAmount, 0),
+      settledCommission: commissions.filter((c) => c.status === 'SETTLED').reduce((sum, c) => sum + c.commissionAmount, 0),
+    });
+  } catch (error) { next(error); }
+});
+
+// --- Events ---
+coreRouter.get('/events', requireAuth, async (req, res, next) => {
+  try {
+    if (isOwner(req)) {
+      res.json(await Event.findMany());
+    } else {
+      const eventIds = req.roles.filter((r) => r.scopeType === 'EVENT').map((r) => r.scopeId);
+      res.json(await Event.findMany({ where: { id: { in: eventIds } } }));
+    }
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const event = await Event.findUnique({ where: { id: req.params.eventId } });
+    if (!event) throw new AppError('Event not found', 404);
+    res.json(event);
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/organizations', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    res.json(await EventOrganization.findMany({ where: { eventId: req.params.eventId }, include: { organization: true } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/competitions', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    res.json(await Competition.findMany({ where: { eventId: req.params.eventId } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/registrations', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    res.json(await EventRegistration.findMany({
+      where: { eventId: req.params.eventId },
+      include: { participant: true, eventOrganization: true },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/orders', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    res.json(await Order.findMany({ where: { eventId: req.params.eventId } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/payments', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const orderIds = await Order.findMany({ where: { eventId: req.params.eventId }, select: { id: true } })
+      .then((rows) => rows.map((r) => r.id));
+    res.json(await Payment.findMany({ where: { orderId: { in: orderIds } } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/refunds', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    res.json(await Refund.findMany({ where: { eventId: req.params.eventId } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/commissions', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const eoIds = await EventOrganization.findMany({ where: { eventId: req.params.eventId }, select: { id: true } })
+      .then((rows) => rows.map((r) => r.id));
+    res.json(await Commission.findMany({ where: { eventOrganizationId: { in: eoIds } } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/analytics', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const [orgCount, regCount, competitionCount, orders, refundAgg, supportCount, liveVoteCount] = await Promise.all([
+      EventOrganization.count({ where: { eventId: req.params.eventId } }),
+      EventRegistration.count({ where: { eventId: req.params.eventId } }),
+      Competition.count({ where: { eventId: req.params.eventId } }),
+      Order.findMany({ where: { eventId: req.params.eventId } }),
+      Refund.aggregate({ _sum: { amount: true }, where: { eventId: req.params.eventId, status: 'COMPLETED' } }),
+      Vote.count({ where: { eventId: req.params.eventId, voteType: 'PRE_EVENT_SUPPORT' } }),
+      Vote.count({ where: { eventId: req.params.eventId, voteType: 'LIVE_SCORE' } }),
+    ]);
+    res.json({
+      organizations: orgCount,
+      registrations: regCount,
+      competitions: competitionCount,
+      paidOrders: orders.filter((o) => o.status === 'PAID').length,
+      revenue: orders.filter((o) => o.status === 'PAID').reduce((sum, o) => sum + o.total, 0),
+      refunds: refundAgg._sum.amount ?? 0,
+      preEventSupports: supportCount,
+      liveVotes: liveVoteCount,
+    });
+  } catch (error) { next(error); }
+});
+
+// --- Participants ---
+coreRouter.post('/participants', requireAuth, async (req, res, next) => {
+  try {
+    const userId = isOwner(req) && req.body.userId ? req.body.userId : req.user.id;
+    const exists = await Participant.findUnique({ where: { userId } });
+    if (exists) throw new AppError('Participant profile already exists', 409);
+    res.status(201).json(await Participant.create({ data: { ...req.body, userId } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/participants/:participantId', requireAuth, async (req, res, next) => {
+  try { res.json(await mustParticipantAccess(req, req.params.participantId)); } catch (error) { next(error); }
+});
+
+coreRouter.patch('/participants/:participantId', requireAuth, async (req, res, next) => {
+  try {
+    const participant = await mustParticipantAccess(req, req.params.participantId);
+    res.json(await Participant.update({
+      where: { id: participant.id },
+      data: pick(req.body, ['displayName', 'dateOfBirth', 'gender', 'emergencyName', 'emergencyPhone', 'profile']),
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/participants/:participantId/events', requireAuth, async (req, res, next) => {
+  try {
+    const participant = await mustParticipantAccess(req, req.params.participantId);
+    res.json(await EventRegistration.findMany({ where: { participantId: participant.id }, include: { event: true } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/participants/:participantId/competitions', requireAuth, async (req, res, next) => {
+  try {
+    const participant = await mustParticipantAccess(req, req.params.participantId);
+    const registrations = await EventRegistration.findMany({ where: { participantId: participant.id }, select: { id: true } });
+    res.json(await RegistrationCompetition.findMany({
+      where: { eventRegistrationId: { in: registrations.map((r) => r.id) } },
+      include: { competition: true, category: true },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/participants/:participantId/results', requireAuth, async (req, res, next) => {
+  try {
+    const participant = await mustParticipantAccess(req, req.params.participantId);
+    const registrations = await EventRegistration.findMany({ where: { participantId: participant.id }, select: { id: true } });
+    const entryIds = await RegistrationCompetition.findMany({
+      where: { eventRegistrationId: { in: registrations.map((r) => r.id) } },
+      select: { id: true },
+    }).then((rows) => rows.map((r) => r.id));
+    res.json(await Result.findMany({ where: { registrationCompetitionId: { in: entryIds } } }));
+  } catch (error) { next(error); }
+});
+
+// --- Competitions ---
+coreRouter.get('/competitions/:competitionId', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    res.json(competition);
+  } catch (error) { next(error); }
+});
+
+coreRouter.patch('/competitions/:competitionId', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    res.json(await Competition.update({
+      where: { id: competition.id },
+      data: pick(req.body, ['name', 'slug', 'type', 'rules', 'votingEnabled', 'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt', 'liveVoteMin', 'liveVoteMax', 'status']),
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.delete('/competitions/:competitionId', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    await Competition.delete({ where: { id: competition.id } });
+    res.status(204).send();
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/competitions/:competitionId/registrations', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    res.json(await RegistrationCompetition.findMany({
+      where: { competitionId: competition.id },
+      include: { eventRegistration: { include: { participant: true } }, category: true },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/competitions/:competitionId/results', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    const entryIds = await RegistrationCompetition.findMany({ where: { competitionId: competition.id }, select: { id: true } })
+      .then((rows) => rows.map((r) => r.id));
+    res.json(await Result.findMany({ where: { registrationCompetitionId: { in: entryIds } } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/competitions/:competitionId/votes', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    const { prisma } = await import('../../models/index.js');
+    const [supports, liveScores] = await Promise.all([
+      prisma.$queryRaw`
+        SELECT participantId AS _id, COUNT(*) AS supports
+        FROM votes
+        WHERE competitionId = ${competition.id} AND voteType = 'PRE_EVENT_SUPPORT'
+        GROUP BY participantId`,
+      prisma.$queryRaw`
+        SELECT competitionId AS _id, AVG(voteValue) AS average, COUNT(*) AS votes
+        FROM votes
+        WHERE competitionId = ${competition.id} AND voteType = 'LIVE_SCORE'
+        GROUP BY competitionId`,
+    ]);
+    res.json({ supports, liveAudienceScores: liveScores });
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/competitions/:competitionId/leaderboard', requireAuth, async (req, res, next) => {
+  try {
+    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    mustEventManager(req, competition.eventId);
+    const entryIds = await RegistrationCompetition.findMany({ where: { competitionId: competition.id }, select: { id: true } })
+      .then((rows) => rows.map((r) => r.id));
+    const results = await Result.findMany({
+      where: { registrationCompetitionId: { in: entryIds }, status: { not: 'VOID' } },
+      orderBy: [{ rank: 'asc' }, { score: 'desc' }],
+    });
+    res.json(results);
+  } catch (error) { next(error); }
+});
+
+// --- Categories ---
+coreRouter.post('/events/:eventId/categories', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const competition = await Competition.findFirst({ where: { id: req.body.competitionId, eventId: req.params.eventId } });
+    if (!competition) throw new AppError('Competition not found', 404);
+    res.status(201).json(await Category.create({ data: req.body }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/categories', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const competitionIds = await Competition.findMany({ where: { eventId: req.params.eventId }, select: { id: true } })
+      .then((rows) => rows.map((r) => r.id));
+    res.json(await Category.findMany({ where: { competitionId: { in: competitionIds } } }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.patch('/categories/:categoryId', requireAuth, async (req, res, next) => {
+  try {
+    const category = await Category.findUnique({ where: { id: req.params.categoryId }, include: { competition: true } });
+    if (!category) throw new AppError('Category not found', 404);
+    mustEventManager(req, category.competition.eventId);
+    res.json(await Category.update({
+      where: { id: category.id },
+      data: pick(req.body, ['name', 'code', 'rules', 'sortOrder']),
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.delete('/categories/:categoryId', requireAuth, async (req, res, next) => {
+  try {
+    const category = await Category.findUnique({ where: { id: req.params.categoryId }, include: { competition: true } });
+    if (!category) throw new AppError('Category not found', 404);
+    mustEventManager(req, category.competition.eventId);
+    await Category.delete({ where: { id: category.id } });
+    res.status(204).send();
+  } catch (error) { next(error); }
+});
