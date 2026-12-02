@@ -39,6 +39,21 @@ ticketsRouter.post('/tickets', requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+ticketsRouter.get('/tickets/me', requireAuth, async (req, res, next) => {
+  try {
+    const tickets = await Ticket.findMany({
+      where: { userId: req.user.id },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true, ticketNo: true, eventId: true, userId: true,
+        orderItemId: true, status: true, createdAt: true, updatedAt: true,
+        event: { select: { id: true, name: true, slug: true, startAt: true, endAt: true, venueName: true, venueCity: true, status: true } },
+      },
+    });
+    res.json(tickets);
+  } catch (error) { next(error); }
+});
+
 ticketsRouter.get('/tickets/:ticketId', requireAuth, async (req, res, next) => {
   try { res.json(await loadTicketForAccess(req, req.params.ticketId)); } catch (error) { next(error); }
 });
@@ -73,7 +88,13 @@ ticketsRouter.post('/tickets/:ticketId/checkin', requireAuth, async (req, res, n
 ticketsRouter.get('/events/:eventId/tickets', requireAuth, async (req, res, next) => {
   try {
     if (!canManageEvent(req, req.params.eventId)) throw new AppError('Insufficient permission', 403);
-    res.json(await Ticket.findMany({ where: { eventId: req.params.eventId } }));
+    res.json(await Ticket.findMany({
+      where: { eventId: req.params.eventId },
+      select: {
+        id: true, ticketNo: true, eventId: true, userId: true,
+        orderItemId: true, status: true, createdAt: true, updatedAt: true,
+      },
+    }));
   } catch (error) { next(error); }
 });
 

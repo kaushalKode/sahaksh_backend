@@ -1,58 +1,64 @@
 import { Router } from 'express';
-import crypto from 'node:crypto';
 import {
   AuditLog, Commission, Competition, Event, EventOrganization, EventRegistration,
-  Order, OrderItem, Payment, Refund, RegistrationCompetition,
+  Order, OrderItem, OrganizationMember, Payment, Refund, RegistrationCompetition,
+  Ticket, User, prisma,
 } from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
-import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors.js';
+import { resolveEventPrice } from '../../shared/pricing.js';
+import {
+  assertMockGatewayEnabled, captureOrderPayment, getPaymentGateway,
+  recordFailedPayment, refNo,
+} from './gateway.js';
 
 export const commerceRouter = Router();
-const refNo = (prefix) => `${prefix}-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-async function capturePayment(order, { provider, providerPaymentId }) {
-  if (order.status !== 'PENDING') throw new AppError('Only pending orders can be recorded as paid', 422);
-  const payment = await Payment.create({
-    data: { orderId: order.id, provider, providerPaymentId, amount: order.total, currency: order.currency, status: 'CAPTURED', verifiedAt: new Date() },
-  });
-  const items = await OrderItem.findMany({ where: { orderId: order.id, type: 'COMPETITION_ENTRY', status: 'ACTIVE' } });
-  const entryIds = items.map((item) => item.registrationCompetitionId).filter(Boolean);
-  await RegistrationCompetition.updateMany({ where: { id: { in: entryIds } }, data: { status: 'CONFIRMED' } });
-  const entries = await RegistrationCompetition.findMany({ where: { id: { in: entryIds } } });
-  const registrationIds = [...new Set(entries.map((e) => e.eventRegistrationId))];
-  const registrations = await EventRegistration.findMany({ where: { id: { in: registrationIds } } });
-  for (const registration of registrations) {
-    const eventOrganization = await EventOrganization.findUnique({ where: { id: registration.eventOrganizationId } });
-    if (!eventOrganization || eventOrganization.status !== 'APPROVED') continue;
-    const existing = await Commission.findFirst({
-      where: { eventOrganizationId: eventOrganization.id, participantId: registration.participantId, status: { not: 'REVERSED' } },
+function canActOnOrder(req, order) {
+  if (hasRole(req, 'OWNER') || order.userId === req.user.id) return true;
+  const orgId = order.metadata?.organizationId;
+  return Boolean(orgId && hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', orgId));
+}
+
+async function resolveVisitorAttribution(eventId, holderUserId, requestedEventOrgId) {
+  if (requestedEventOrgId) {
+    const eo = await EventOrganization.findFirst({
+      where: { id: requestedEventOrgId, eventId, status: 'APPROVED' },
     });
-    if (existing) continue;
-    const grossAmount = items
-      .filter((item) => item.participantId === registration.participantId)
-      .reduce((sum, item) => sum + item.totalAmount, 0);
-    const commissionAmount = eventOrganization.commissionParticipantAmount;
-    await Commission.create({
-      data: {
-        eventOrganizationId: eventOrganization.id,
-        orderId: order.id,
-        participantId: registration.participantId,
-        grossAmount,
-        commissionType: 'PARTICIPANT',
-        commissionUnitAmount: commissionAmount,
-        commissionAmount,
-        netAmount: Math.max(0, grossAmount - commissionAmount),
-        status: 'PENDING',
-      },
-    });
+    if (!eo) throw new AppError('Approved event organization not found for this event', 422);
+    return eo;
   }
-  await EventRegistration.updateMany({
-    where: { id: { in: registrations.map((r) => r.id) }, status: 'PENDING' },
-    data: { status: 'CONFIRMED' },
+  const memberships = await OrganizationMember.findMany({
+    where: { userId: holderUserId, status: 'ACTIVE' },
+    select: { organizationId: true },
   });
-  await Order.update({ where: { id: order.id }, data: { status: 'PAID' } });
-  return payment;
+  if (!memberships.length) return null;
+  return EventOrganization.findFirst({
+    where: {
+      eventId,
+      status: 'APPROVED',
+      organizationId: { in: memberships.map((m) => m.organizationId) },
+    },
+    orderBy: { joinedAt: 'asc' },
+  });
+}
+
+async function reverseCommission(commission) {
+  await Commission.create({
+    data: {
+      eventOrganizationId: commission.eventOrganizationId,
+      orderId: commission.orderId,
+      participantId: commission.participantId,
+      grossAmount: commission.grossAmount,
+      commissionType: commission.commissionType,
+      commissionUnitAmount: commission.commissionUnitAmount,
+      commissionAmount: commission.commissionAmount,
+      netAmount: commission.netAmount,
+      status: 'REVERSED',
+      reversalOf: commission.id,
+    },
+  });
+  await Commission.update({ where: { id: commission.id }, data: { status: 'REVERSED' } });
 }
 
 commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
@@ -66,18 +72,42 @@ commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
     });
     if (entries.length !== items.length || entries.some((e) => e.eventRegistration.eventId !== eventId))
       throw new AppError('Invalid competition entries', 422);
-    const ownedRegistrationIds = entries.map((e) => e.eventRegistrationId);
+    if (entries.some((e) => e.status !== 'PENDING'))
+      throw new AppError('Only pending competition entries can be ordered', 422);
+
+    const existingPaidItem = await OrderItem.findFirst({
+      where: {
+        registrationCompetitionId: { in: items },
+        status: 'ACTIVE',
+        order: { status: 'PAID' },
+      },
+    });
+    if (existingPaidItem) throw new AppError('One or more competition entries have already been paid', 409);
+
+    const ownedRegistrationIds = [...new Set(entries.map((e) => e.eventRegistrationId))];
     const owned = await EventRegistration.findMany({
       where: { id: { in: ownedRegistrationIds } },
-      include: { participant: true },
+      include: { participant: true, eventOrganization: true },
     });
-    if (owned.some((r) => r.participant.userId !== req.user.id))
+
+    const isOwner = hasRole(req, 'OWNER');
+    const isAllParticipantOwned = owned.every((r) => r.participant.userId === req.user.id);
+    const isAllOrgAdminOwned = owned.every((r) =>
+      hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', r.eventOrganization.organizationId),
+    );
+    if (!isOwner && !isAllParticipantOwned && !isAllOrgAdminOwned)
       throw new AppError("Cannot order another participant's entry", 403);
+
     const total = entries.reduce((sum, e) => sum + e.entryFee, 0);
     const currencies = [...new Set(entries.map((e) => e.currency))];
     if (currencies.length !== 1) throw new AppError('All competition entries in an order must have the same currency', 422);
     const currency = currencies[0];
-    const order = await Order.create({ data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, total, currency } });
+    const orgIds = [...new Set(owned.map((r) => r.eventOrganization.organizationId))];
+    const metadata = orgIds.length === 1 ? { organizationId: orgIds[0] } : undefined;
+
+    const order = await Order.create({
+      data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, total, currency, metadata },
+    });
     const orderItems = await Promise.all(entries.map((entry) =>
       OrderItem.create({
         data: {
@@ -98,25 +128,212 @@ commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+commerceRouter.post('/orders/tickets', requireAuth, async (req, res, next) => {
+  try {
+    const { eventId, quantity = 1, eventOrganizationId: requestedEventOrgId, visitorUserId } = req.body;
+    if (!eventId) throw new AppError('eventId is required', 422);
+    const qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 20)
+      throw new AppError('quantity must be a whole number between 1 and 20', 422);
+
+    const event = await Event.findUnique({ where: { id: eventId } });
+    if (!event) throw new AppError('Event not found', 404);
+    if (event.status === 'CANCELLED') throw new AppError('Cannot purchase tickets for a cancelled event', 422);
+
+    let holderUserId = req.user.id;
+    if (visitorUserId && visitorUserId !== req.user.id) {
+      const targetUser = await User.findUnique({ where: { id: visitorUserId } });
+      if (!targetUser || targetUser.status !== 'ACTIVE') throw new AppError('Active visitor user not found', 404);
+      const isEventStaff = hasRole(req, 'OWNER') || hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId);
+      if (!isEventStaff) {
+        const visitorMemberships = await OrganizationMember.findMany({
+          where: { userId: visitorUserId, status: 'ACTIVE' },
+          select: { organizationId: true },
+        });
+        const managesVisitorOrg = visitorMemberships.some((m) =>
+          hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', m.organizationId),
+        );
+        if (!managesVisitorOrg) throw new AppError('Insufficient permission to buy tickets for another user', 403);
+      }
+      holderUserId = targetUser.id;
+    }
+
+    const pricing = await resolveEventPrice({ eventId, chargeType: 'TICKET' });
+    const eventOrganization = await resolveVisitorAttribution(eventId, holderUserId, requestedEventOrgId);
+    const total = pricing.amount * qty;
+
+    const metadata = {
+      ticketHolderUserId: holderUserId,
+      ...(eventOrganization ? { eventOrganizationId: eventOrganization.id, organizationId: eventOrganization.organizationId } : {}),
+    };
+
+    const { order, items } = await prisma.$transaction(async (tx) => {
+      const createdOrder = await tx.order.create({
+        data: {
+          orderNo: refNo('ORD'),
+          userId: req.user.id,
+          eventId,
+          subtotal: total,
+          total,
+          currency: pricing.currency,
+          metadata,
+        },
+      });
+      const createdItems = [];
+      for (let i = 0; i < qty; i++) {
+        const item = await tx.orderItem.create({
+          data: {
+            orderId: createdOrder.id,
+            eventId,
+            type: 'TICKET',
+            description: `${event.name} — Visitor Ticket`,
+            quantity: 1,
+            unitAmount: pricing.amount,
+            totalAmount: pricing.amount,
+            currency: pricing.currency,
+          },
+        });
+        createdItems.push(item);
+      }
+      return { order: createdOrder, items: createdItems };
+    });
+
+    res.status(201).json({ order, items });
+  } catch (error) { next(error); }
+});
+
+commerceRouter.get('/orders/me', requireAuth, async (req, res, next) => {
+  try {
+    const orders = await Order.findMany({
+      where: { userId: req.user.id },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        items: {
+          include: {
+            ticket: { select: { id: true, ticketNo: true, status: true, eventId: true } },
+          },
+        },
+        payments: true,
+      },
+    });
+    res.json(orders);
+  } catch (error) { next(error); }
+});
+
+commerceRouter.get('/orders/:orderId', requireAuth, async (req, res, next) => {
+  try {
+    const order = await Order.findUnique({
+      where: { id: req.params.orderId },
+      include: {
+        items: {
+          include: {
+            ticket: { select: { id: true, ticketNo: true, status: true, eventId: true } },
+          },
+        },
+        payments: true,
+        refunds: true,
+      },
+    });
+    if (!order) throw new AppError('Order not found', 404);
+    if (!canActOnOrder(req, order) && !hasRole(req, 'EVENT_ADMIN', 'EVENT', order.eventId)) {
+      throw new AppError('Insufficient permission', 403);
+    }
+    res.json(order);
+  } catch (error) { next(error); }
+});
+
+commerceRouter.post('/payments/checkout', requireAuth, async (req, res, next) => {
+  try {
+    const order = await Order.findUnique({ where: { id: req.body.orderId } });
+    if (!order) throw new AppError('Order not found', 404);
+    if (!canActOnOrder(req, order)) throw new AppError("Cannot pay another user's order", 403);
+    if (order.status !== 'PENDING') throw new AppError('Only pending orders can initiate checkout', 422);
+
+    const gateway = getPaymentGateway();
+    const session = gateway.createCheckoutSession(order);
+    const payment = await Payment.create({
+      data: {
+        orderId: order.id,
+        provider: session.provider,
+        providerPaymentId: session.providerPaymentId,
+        amount: order.total,
+        currency: order.currency,
+        status: 'PENDING',
+        rawWebhook: { providerOrderId: session.providerOrderId, mode: session.mode },
+      },
+    });
+
+    res.status(201).json({ payment, checkout: session });
+  } catch (error) { next(error); }
+});
+
+commerceRouter.post('/payments/mock/simulate', requireAuth, async (req, res, next) => {
+  try {
+    assertMockGatewayEnabled();
+    const { orderId, providerPaymentId, outcome = 'CAPTURED', failureReason } = req.body;
+
+    let resolvedOrderId = orderId;
+    if (!resolvedOrderId && providerPaymentId) {
+      const existing = await Payment.findUnique({ where: { providerPaymentId } });
+      if (!existing) throw new AppError('Payment session not found', 404);
+      resolvedOrderId = existing.orderId;
+    }
+    if (!resolvedOrderId) throw new AppError('orderId or providerPaymentId is required', 422);
+
+    const order = await Order.findUnique({ where: { id: resolvedOrderId } });
+    if (!order) throw new AppError('Order not found', 404);
+    if (!canActOnOrder(req, order)) throw new AppError("Cannot simulate payment for another user's order", 403);
+
+    const gateway = getPaymentGateway();
+    const event = gateway.parseSimulationEvent({ providerPaymentId, outcome, failureReason });
+
+    if (event.outcome === 'FAILED') {
+      const payment = await recordFailedPayment(order.id, event);
+      return res.status(200).json({ payment, orderStatus: order.status, mode: 'MOCK' });
+    }
+
+    const { payment, tickets } = await captureOrderPayment(order.id, event);
+    return res.status(201).json({ payment, tickets, mode: 'MOCK' });
+  } catch (error) { next(error); }
+});
+
 commerceRouter.post('/payments/record', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
   try {
     const order = await Order.findUnique({ where: { id: req.body.orderId } });
     if (!order) throw new AppError('Order not found', 404);
     if (Number(req.body.amount) !== order.total || req.body.currency !== order.currency)
       throw new AppError('Payment amount or currency does not match order', 422);
-    res.status(201).json(await capturePayment(order, req.body));
+    const { payment } = await captureOrderPayment(order.id, {
+      provider: req.body.provider,
+      providerPaymentId: req.body.providerPaymentId,
+      rawWebhook: req.body.metadata ?? null,
+    });
+    res.status(201).json(payment);
   } catch (error) { next(error); }
 });
 
 commerceRouter.post('/payments/mock', requireAuth, async (req, res, next) => {
   try {
-    if (!env.enableMockPayments || env.nodeEnv === 'production') throw new AppError('Mock payments are disabled', 404);
+    assertMockGatewayEnabled();
     const order = await Order.findUnique({ where: { id: req.body.orderId } });
     if (!order) throw new AppError('Order not found', 404);
-    if (!hasRole(req, 'OWNER') && order.userId !== req.user.id)
+    if (!canActOnOrder(req, order))
       throw new AppError("Cannot pay another user's order", 403);
-    const payment = await capturePayment(order, { provider: 'MOCK', providerPaymentId: `MOCK-${crypto.randomUUID()}` });
-    res.status(201).json({ payment, mode: 'MOCK' });
+
+    const outcome = req.body.outcome ?? 'CAPTURED';
+    const event = getPaymentGateway().parseSimulationEvent({
+      providerPaymentId: req.body.providerPaymentId,
+      outcome,
+      failureReason: req.body.failureReason,
+    });
+
+    if (event.outcome === 'FAILED') {
+      const payment = await recordFailedPayment(order.id, event);
+      return res.status(200).json({ payment, orderStatus: order.status, mode: 'MOCK' });
+    }
+
+    const { payment, tickets } = await captureOrderPayment(order.id, event);
+    res.status(201).json({ payment, tickets, mode: 'MOCK' });
   } catch (error) { next(error); }
 });
 
@@ -128,12 +345,13 @@ commerceRouter.post('/refunds', requireAuth, async (req, res, next) => {
       OrderItem.findUnique({ where: { id: orderItemId } }),
     ]);
     if (!order || !item || item.orderId !== order.id) throw new AppError('Order item not found for order', 404);
+    if (order.status === 'PENDING' || order.status === 'CANCELLED')
+      throw new AppError('Only paid orders can be refunded', 422);
     const event = await Event.findUnique({ where: { id: order.eventId } });
     if (!event) throw new AppError('Event not found', 404);
     if (!hasRole(req, 'EVENT_ADMIN', 'EVENT', event.id) && !hasRole(req, 'OWNER'))
       throw new AppError('Insufficient permission', 403);
     if (amount > item.totalAmount) throw new AppError('Refund exceeds item amount', 422);
-    const { prisma } = await import('../../models/index.js');
     const alreadyRefunded = await prisma.$queryRaw`
       SELECT COALESCE(SUM(amount), 0) AS total FROM refunds
       WHERE orderItemId = ${item.id} AND status IN ('PENDING','APPROVED','PROCESSING','COMPLETED')`;
@@ -176,39 +394,56 @@ commerceRouter.post('/refunds/:refundId/process', requireAuth, async (req, res, 
     });
     await OrderItem.update({ where: { id: refund.orderItemId }, data: { status: 'REFUNDED' } });
     const refundedItem = await OrderItem.findUnique({ where: { id: refund.orderItemId } });
-    const refundedEntry = refundedItem?.registrationCompetitionId
-      ? await RegistrationCompetition.findUnique({ where: { id: refundedItem.registrationCompetitionId } })
-      : null;
-    const refundedRegistration = refundedEntry
-      ? await EventRegistration.findUnique({ where: { id: refundedEntry.eventRegistrationId } })
-      : null;
-    const commission = refundedRegistration
-      ? await Commission.findFirst({
-          where: { eventOrganizationId: refundedRegistration.eventOrganizationId, participantId: refund.participantId, status: { not: 'REVERSED' } },
-        })
-      : null;
-    if (commission) {
-      const remainingEntries = await OrderItem.count({
-        where: { eventId: refund.eventId, participantId: refund.participantId, type: 'COMPETITION_ENTRY', status: 'ACTIVE' },
+
+    if (refundedItem?.type === 'TICKET') {
+      await Ticket.updateMany({ where: { orderItemId: refundedItem.id }, data: { status: 'REFUNDED' } });
+      const remainingTickets = await OrderItem.count({
+        where: { orderId: refund.orderId, type: 'TICKET', status: 'ACTIVE' },
       });
-      if (!remainingEntries) {
-        await Commission.create({
-          data: {
-            eventOrganizationId: commission.eventOrganizationId,
-            orderId: commission.orderId,
-            participantId: commission.participantId,
-            grossAmount: commission.grossAmount,
-            commissionType: commission.commissionType,
-            commissionUnitAmount: commission.commissionUnitAmount,
-            commissionAmount: commission.commissionAmount,
-            netAmount: commission.netAmount,
-            status: 'REVERSED',
-            reversalOf: commission.id,
-          },
+      if (!remainingTickets) {
+        const visitorCommission = await Commission.findFirst({
+          where: { orderId: refund.orderId, commissionType: 'VISITOR', status: { not: 'REVERSED' } },
         });
-        await Commission.update({ where: { id: commission.id }, data: { status: 'REVERSED' } });
+        if (visitorCommission) await reverseCommission(visitorCommission);
       }
     }
+
+    if (refundedItem?.registrationCompetitionId) {
+      const refundedEntry = await RegistrationCompetition.update({
+        where: { id: refundedItem.registrationCompetitionId },
+        data: { status: 'REFUNDED' },
+      });
+      const activeRegEntries = await RegistrationCompetition.count({
+        where: { eventRegistrationId: refundedEntry.eventRegistrationId, status: { in: ['PENDING', 'CONFIRMED'] } },
+      });
+      if (!activeRegEntries) {
+        await EventRegistration.update({
+          where: { id: refundedEntry.eventRegistrationId },
+          data: { status: 'REFUNDED' },
+        });
+      }
+      const refundedRegistration = await EventRegistration.findUnique({
+        where: { id: refundedEntry.eventRegistrationId },
+      });
+      const commission = refundedRegistration
+        ? await Commission.findFirst({
+            where: { eventOrganizationId: refundedRegistration.eventOrganizationId, participantId: refund.participantId, status: { not: 'REVERSED' } },
+          })
+        : null;
+      if (commission) {
+        const remainingEntries = await OrderItem.count({
+          where: { eventId: refund.eventId, participantId: refund.participantId, type: 'COMPETITION_ENTRY', status: 'ACTIVE' },
+        });
+        if (!remainingEntries) await reverseCommission(commission);
+      }
+    }
+
+    const remainingActiveItems = await OrderItem.count({ where: { orderId: refund.orderId, status: 'ACTIVE' } });
+    await Order.update({
+      where: { id: refund.orderId },
+      data: { status: remainingActiveItems ? 'PARTIALLY_REFUNDED' : 'REFUNDED' },
+    });
+
     await AuditLog.create({
       data: { actorUserId: req.user.id, entityType: 'Refund', entityId: refund.id, action: 'REFUND_COMPLETED', beforeJson, afterJson: refund },
     });

@@ -10,6 +10,7 @@ export const env = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? '7d',
   jwtIssuer: process.env.JWT_ISSUER ?? 'sahaksh-api',
   jwtAudience: process.env.JWT_AUDIENCE ?? 'sahaksh-client',
+  paymentProvider: (process.env.PAYMENT_PROVIDER ?? 'MOCK').toUpperCase(),
   enableMockPayments: process.env.ENABLE_MOCK_PAYMENTS === 'true',
   allowedOrigins: (process.env.ALLOWED_ORIGINS ?? '').split(',').map((v) => v.trim()).filter(Boolean),
 };
