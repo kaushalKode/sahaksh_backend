@@ -5,6 +5,7 @@ import {
   RegistrationCompetition, Result, User, Vote,
 } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
+import { normalizeDateFields, validateCompetitionDates } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
 
 export const coreRouter = Router();
@@ -260,7 +261,9 @@ coreRouter.post('/participants', requireAuth, async (req, res, next) => {
     const userId = isOwner(req) && req.body.userId ? req.body.userId : req.user.id;
     const exists = await Participant.findUnique({ where: { userId } });
     if (exists) throw new AppError('Participant profile already exists', 409);
-    res.status(201).json(await Participant.create({ data: { ...req.body, userId } }));
+    const data = pick(req.body, ['displayName', 'dateOfBirth', 'gender', 'emergencyName', 'emergencyPhone', 'profile']);
+    normalizeDateFields(data, ['dateOfBirth']);
+    res.status(201).json(await Participant.create({ data: { ...data, userId } }));
   } catch (error) { next(error); }
 });
 
@@ -271,9 +274,11 @@ coreRouter.get('/participants/:participantId', requireAuth, async (req, res, nex
 coreRouter.patch('/participants/:participantId', requireAuth, async (req, res, next) => {
   try {
     const participant = await mustParticipantAccess(req, req.params.participantId);
+    const data = pick(req.body, ['displayName', 'dateOfBirth', 'gender', 'emergencyName', 'emergencyPhone', 'profile']);
+    normalizeDateFields(data, ['dateOfBirth']);
     res.json(await Participant.update({
       where: { id: participant.id },
-      data: pick(req.body, ['displayName', 'dateOfBirth', 'gender', 'emergencyName', 'emergencyPhone', 'profile']),
+      data,
     }));
   } catch (error) { next(error); }
 });
@@ -323,9 +328,17 @@ coreRouter.patch('/competitions/:competitionId', requireAuth, async (req, res, n
     const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
     if (!competition) throw new AppError('Competition not found', 404);
     mustEventManager(req, competition.eventId);
+    const data = pick(req.body, ['name', 'slug', 'type', 'rules', 'votingEnabled', 'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt', 'liveVoteMin', 'liveVoteMax', 'status']);
+    normalizeDateFields(data, ['preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt']);
+    validateCompetitionDates({
+      preVoteOpenAt: 'preVoteOpenAt' in data ? data.preVoteOpenAt : competition.preVoteOpenAt,
+      preVoteCloseAt: 'preVoteCloseAt' in data ? data.preVoteCloseAt : competition.preVoteCloseAt,
+      liveVoteOpenAt: 'liveVoteOpenAt' in data ? data.liveVoteOpenAt : competition.liveVoteOpenAt,
+      liveVoteCloseAt: 'liveVoteCloseAt' in data ? data.liveVoteCloseAt : competition.liveVoteCloseAt,
+    });
     res.json(await Competition.update({
       where: { id: competition.id },
-      data: pick(req.body, ['name', 'slug', 'type', 'rules', 'votingEnabled', 'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt', 'liveVoteMin', 'liveVoteMax', 'status']),
+      data,
     }));
   } catch (error) { next(error); }
 });

@@ -15,8 +15,17 @@ export function errorHandler(error, _req, res, _next) {
   if (error?.name === 'ValidationError') {
     return res.status(422).json({ message: 'Validation failed', details: isProduction ? undefined : error.errors });
   }
-  if (error?.code === 11000) {
-    return res.status(409).json({ message: 'Duplicate record', details: isProduction ? undefined : error.keyValue });
+  if (error?.name === 'PrismaClientValidationError') {
+    return res.status(422).json({ message: 'Validation failed', details: isProduction ? undefined : error.message });
+  }
+  if (error?.code === 11000 || error?.code === 'P2002') {
+    return res.status(409).json({ message: 'Duplicate record', details: isProduction ? undefined : (error.meta ?? error.keyValue) });
+  }
+  if (error?.code === 'P2025') {
+    return res.status(404).json({ message: 'Record not found', details: isProduction ? undefined : error.meta });
+  }
+  if (error?.code === 'P2003' || error?.code === 'P2000') {
+    return res.status(422).json({ message: 'Invalid data or reference', details: isProduction ? undefined : error.meta });
   }
   const status = error.statusCode ?? 500;
   if (status >= 500) console.error(error);

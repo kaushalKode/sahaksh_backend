@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { Category, Competition, EventPricing } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
+import { parseDateInput } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
 
 export const pricingRouter = Router({ mergeParams: true });
@@ -40,8 +41,11 @@ pricingRouter.post('/', requireAuth, async (req, res, next) => {
       if (!category) throw new AppError('Category not found for competition', 404);
     }
 
-    const effectiveAt = effectiveFrom ? new Date(effectiveFrom) : new Date();
-    if (Number.isNaN(effectiveAt.valueOf())) throw new AppError('effectiveFrom must be a valid date', 422);
+    const effectiveAt = parseDateInput(effectiveFrom, 'effectiveFrom') ?? new Date();
+    const effectiveEnd = parseDateInput(effectiveTo, 'effectiveTo') ?? null;
+    if (effectiveEnd && effectiveEnd <= effectiveAt) {
+      throw new AppError('effectiveTo must be after effectiveFrom', 422);
+    }
 
     const scope = {
       eventId,
@@ -65,7 +69,7 @@ pricingRouter.post('/', requireAuth, async (req, res, next) => {
         amount,
         currency: currency ?? 'INR',
         effectiveFrom: effectiveAt,
-        effectiveTo: effectiveTo ? new Date(effectiveTo) : null,
+        effectiveTo: effectiveEnd,
         configuredBy: req.user.id,
       },
     }));

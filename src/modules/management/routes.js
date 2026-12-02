@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { AuditLog, Competition, Event, EventOrganization, Organization, OrganizationMember, Role, User, UserRole } from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
+import { normalizeDateFields, parseDateInput, validateCompetitionDates, validateEventDates } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
 
 export const managementRouter = Router();
@@ -44,13 +45,22 @@ managementRouter.post('/organizations', requireAuth, async (req, res, next) => {
 managementRouter.post('/events', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
   try {
     const { venue, ...rest } = req.body;
+    const data = pick(rest, [
+      'name', 'slug', 'type', 'description', 'status',
+      'startAt', 'endAt', 'registrationStart', 'registrationEnd',
+      'venueName', 'venueAddress', 'venueCity',
+    ]);
+    if (venue) {
+      if (venue.name !== undefined) data.venueName = venue.name;
+      if (venue.address !== undefined) data.venueAddress = venue.address;
+      if (venue.city !== undefined) data.venueCity = venue.city;
+    }
+    normalizeDateFields(data, ['registrationStart', 'registrationEnd'], ['startAt', 'endAt']);
+    validateEventDates(data);
     res.status(201).json(await Event.create({
       data: {
-        ...rest,
+        ...data,
         createdBy: req.user.id,
-        venueName: venue?.name,
-        venueAddress: venue?.address,
-        venueCity: venue?.city,
       },
     }));
   } catch (error) { next(error); }
@@ -59,15 +69,29 @@ managementRouter.post('/events', requireAuth, allowRoles('OWNER'), async (req, r
 managementRouter.patch('/events/:eventId', requireAuth, async (req, res, next) => {
   try {
     if (!eventAdmin(req, req.params.eventId) && !hasRole(req, 'OWNER')) throw new AppError('Insufficient permission', 403);
-    const allowed = ['name', 'slug', 'type', 'description', 'status', 'startAt', 'endAt', 'registrationStart', 'registrationEnd'];
+    const existing = await Event.findUnique({ where: { id: req.params.eventId } });
+    if (!existing) throw new AppError('Event not found', 404);
+    const allowed = [
+      'name', 'slug', 'type', 'description', 'status',
+      'startAt', 'endAt', 'registrationStart', 'registrationEnd',
+      'venueName', 'venueAddress', 'venueCity',
+    ];
     const data = pick(req.body, allowed);
     if (req.body.venue) {
-      data.venueName = req.body.venue.name;
-      data.venueAddress = req.body.venue.address;
-      data.venueCity = req.body.venue.city;
+      if (req.body.venue.name !== undefined) data.venueName = req.body.venue.name;
+      if (req.body.venue.address !== undefined) data.venueAddress = req.body.venue.address;
+      if (req.body.venue.city !== undefined) data.venueCity = req.body.venue.city;
     }
+    if ('startAt' in data) data.startAt = parseDateInput(data.startAt, 'startAt', { required: true });
+    if ('endAt' in data) data.endAt = parseDateInput(data.endAt, 'endAt', { required: true });
+    normalizeDateFields(data, ['registrationStart', 'registrationEnd']);
+    validateEventDates({
+      startAt: data.startAt ?? existing.startAt,
+      endAt: data.endAt ?? existing.endAt,
+      registrationStart: 'registrationStart' in data ? data.registrationStart : existing.registrationStart,
+      registrationEnd: 'registrationEnd' in data ? data.registrationEnd : existing.registrationEnd,
+    });
     const event = await Event.update({ where: { id: req.params.eventId }, data });
-    if (!event) throw new AppError('Event not found', 404);
     res.json(event);
   } catch (error) { next(error); }
 });
@@ -101,7 +125,14 @@ managementRouter.patch('/events/:eventId/organizations/:eventOrganizationId/comm
 managementRouter.post('/events/:eventId/competitions', requireAuth, async (req, res, next) => {
   try {
     if (!eventAdmin(req, req.params.eventId) && !hasRole(req, 'OWNER')) throw new AppError('Insufficient permission', 403);
-    res.status(201).json(await Competition.create({ data: { ...req.body, eventId: req.params.eventId } }));
+    const data = pick(req.body, [
+      'name', 'slug', 'type', 'rules', 'votingEnabled',
+      'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt',
+      'liveVoteMin', 'liveVoteMax', 'status',
+    ]);
+    normalizeDateFields(data, ['preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt']);
+    validateCompetitionDates(data);
+    res.status(201).json(await Competition.create({ data: { ...data, eventId: req.params.eventId } }));
   } catch (error) { next(error); }
 });
 
