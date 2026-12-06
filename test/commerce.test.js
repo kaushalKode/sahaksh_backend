@@ -386,13 +386,14 @@ test('visitor ticket checkout -> simulated failure + retry -> auto ticket issuan
 test('POST /api/v1/payments/mock works for participant entries and is blocked in production', async () => {
   const snaps = snapshot([
     env, User, UserRole, RegistrationCompetition, EventRegistration,
-    EventOrganization, Order, OrderItem, Payment, Commission, prisma,
+    EventOrganization, Order, OrderItem, Payment, Ticket, Commission, prisma,
   ]);
 
   const db = {
     orders: [],
     orderItems: [],
     payments: [],
+    tickets: [],
     commissions: [],
     reg: { id: 'reg-1', eventId: 'evt-1', participantId: 'part-1', eventOrganizationId: 'eo-1', status: 'PENDING' },
     entry: { id: 'rc-1', eventRegistrationId: 'reg-1', competitionId: 'comp-1', entryFee: 499, currency: 'INR', status: 'PENDING' },
@@ -456,6 +457,17 @@ test('POST /api/v1/payments/mock works for participant entries and is blocked in
     db.commissions.push(row);
     return row;
   };
+  Ticket.findUnique = async ({ where }) => (
+    db.tickets.find((t) => (
+      (where.eventRegistrationId && t.eventRegistrationId === where.eventRegistrationId) ||
+      (where.orderItemId && t.orderItemId === where.orderItemId)
+    )) ?? null
+  );
+  Ticket.create = async ({ data }) => {
+    const row = { id: nextId('tkt'), createdAt: new Date(), updatedAt: new Date(), ...data };
+    db.tickets.push(row);
+    return { ...row };
+  };
 
   prisma.$transaction = async (fn) => fn({
     order: Order,
@@ -491,6 +503,9 @@ test('POST /api/v1/payments/mock works for participant entries and is blocked in
     assert.equal(payRes.status, 201);
     assert.equal(db.entry.status, 'CONFIRMED');
     assert.equal(db.reg.status, 'CONFIRMED');
+    assert.equal(db.tickets.length, 1);
+    assert.equal(db.tickets[0].ticketType, 'PARTICIPANT');
+    assert.equal(db.tickets[0].userId, 'part-user-1');
     assert.equal(db.commissions[0].commissionType, 'PARTICIPANT');
     assert.equal(db.commissions[0].commissionAmount, 150);
 

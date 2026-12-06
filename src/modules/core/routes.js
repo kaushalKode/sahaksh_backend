@@ -1,12 +1,20 @@
 import { Router } from 'express';
 import {
-  Category, Commission, Competition, Event, EventOrganization, EventRegistration,
+  Category, Comment, Commission, Competition, Event, EventOrganization, EventRegistration,
   Order, Organization, OrganizationMember, Participant, Payment, Refund,
-  RegistrationCompetition, Result, User, Vote,
+  RegistrationCompetition, Result, Ticket, User, Vote,
 } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
 import { normalizeDateFields, validateCompetitionDates } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
+import {
+  normalizeUsername,
+  parseAge,
+  parseAvatarUrl,
+  parseBio,
+  parseWeight,
+  publicUserFields,
+} from '../../shared/users.js';
 
 export const coreRouter = Router();
 const isOwner = (req) => hasRole(req, 'OWNER');
@@ -25,10 +33,76 @@ async function mustParticipantAccess(req, participantId) {
 
 coreRouter.patch('/users/me', requireAuth, async (req, res, next) => {
   try {
-    const allowed = ['name', 'phone'];
-    const data = Object.fromEntries(Object.entries(req.body).filter(([key]) => allowed.includes(key)));
+    const data = {};
+    if ('name' in req.body) {
+      if (!req.body.name || !String(req.body.name).trim()) throw new AppError('Name cannot be empty', 422);
+      data.name = String(req.body.name).trim();
+    }
+    if ('phone' in req.body) data.phone = req.body.phone ? String(req.body.phone).trim() : null;
+    if ('username' in req.body) {
+      const clean = normalizeUsername(req.body.username);
+      data.username = clean;
+    }
+    if ('age' in req.body) data.age = parseAge(req.body.age);
+    if ('weight' in req.body) data.weight = parseWeight(req.body.weight);
+    if ('avatarUrl' in req.body) data.avatarUrl = parseAvatarUrl(req.body.avatarUrl);
+    if ('bio' in req.body) data.bio = parseBio(req.body.bio);
+
     const user = await User.update({ where: { id: req.user.id }, data });
-    res.json({ id: user.id, name: user.name, email: user.email, phone: user.phone });
+    if (data.weight !== undefined || data.name !== undefined) {
+      const participant = await Participant.findUnique({ where: { userId: req.user.id } });
+      if (participant) {
+        const participantData = {};
+        if (data.weight !== undefined) participantData.weight = data.weight;
+        if (data.name !== undefined && !participant.displayName) participantData.displayName = data.name;
+        if (Object.keys(participantData).length) {
+          await Participant.update({ where: { id: participant.id }, data: participantData });
+        }
+      }
+    }
+    res.json(publicUserFields(user));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/users/me/events', requireAuth, async (req, res, next) => {
+  try {
+    const [tickets, participant] = await Promise.all([
+      Ticket.findMany({
+        where: { userId: req.user.id },
+        include: {
+          event: true,
+          checkin: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      Participant.findUnique({ where: { userId: req.user.id } }),
+    ]);
+
+    const visiting = tickets
+      .filter((t) => (t.ticketType ?? (t.eventRegistrationId ? 'PARTICIPANT' : 'VISITOR')) === 'VISITOR')
+      .map((t) => ({
+        ticketId: t.id,
+        ticketNo: t.ticketNo,
+        ticketStatus: t.status,
+        visitState: t.checkin || t.status === 'USED' ? 'VISITED' : 'REGISTERED_TO_VISIT',
+        checkedInAt: t.checkin?.checkedInAt ?? null,
+        event: t.event,
+      }));
+
+    const participating = participant
+      ? await EventRegistration.findMany({
+          where: { participantId: participant.id },
+          include: {
+            event: true,
+            eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true } } } },
+            competitions: { include: { competition: true, category: true } },
+            ticket: { select: { id: true, ticketNo: true, status: true, ticketType: true } },
+          },
+          orderBy: { registeredAt: 'desc' },
+        })
+      : [];
+
+    res.json({ visiting, participating });
   } catch (error) { next(error); }
 });
 
@@ -80,7 +154,15 @@ coreRouter.get('/organizations/:organizationId/members', requireAuth, async (req
     mustOrgManager(req, req.params.organizationId);
     res.json(await OrganizationMember.findMany({
       where: { organizationId: req.params.organizationId },
-      include: { user: { select: { id: true, name: true, email: true, phone: true, status: true } } },
+      include: {
+        user: {
+          select: {
+            id: true, name: true, username: true, email: true, phone: true,
+            age: true, weight: true, avatarUrl: true, status: true,
+            roles: { include: { role: { select: { code: true } } } },
+          },
+        },
+      },
     }));
   } catch (error) { next(error); }
 });
@@ -116,7 +198,18 @@ coreRouter.get('/organizations/:organizationId/participants', requireAuth, async
     }).then((rows) => rows.map((r) => r.id));
     res.json(await EventRegistration.findMany({
       where: { eventOrganizationId: { in: eoIds } },
-      include: { participant: true, event: { select: { id: true, name: true, slug: true } } },
+      include: {
+        participant: {
+          include: {
+            user: {
+              select: { id: true, name: true, username: true, email: true, phone: true, age: true, weight: true, avatarUrl: true },
+            },
+          },
+        },
+        event: { select: { id: true, name: true, slug: true, startAt: true, endAt: true } },
+        competitions: { include: { competition: { select: { id: true, name: true, type: true } }, category: true } },
+        ticket: { select: { id: true, ticketNo: true, status: true, ticketType: true } },
+      },
     }));
   } catch (error) { next(error); }
 });
@@ -286,7 +379,60 @@ coreRouter.patch('/participants/:participantId', requireAuth, async (req, res, n
 coreRouter.get('/participants/:participantId/events', requireAuth, async (req, res, next) => {
   try {
     const participant = await mustParticipantAccess(req, req.params.participantId);
-    res.json(await EventRegistration.findMany({ where: { participantId: participant.id }, include: { event: true } }));
+    res.json(await EventRegistration.findMany({
+      where: { participantId: participant.id },
+      include: {
+        event: true,
+        eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true, type: true } } } },
+        competitions: { include: { competition: true, category: true } },
+        ticket: { select: { id: true, ticketNo: true, status: true, ticketType: true } },
+      },
+      orderBy: { registeredAt: 'desc' },
+    }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/participants/:participantId/stats', requireAuth, async (req, res, next) => {
+  try {
+    const participant = await mustParticipantAccess(req, req.params.participantId);
+    const [user, registrations, votesReceived, commentsReceived] = await Promise.all([
+      User.findUnique({ where: { id: participant.userId } }),
+      EventRegistration.findMany({
+        where: { participantId: participant.id },
+        include: { competitions: { select: { id: true, status: true } } },
+      }),
+      Vote.count({ where: { participantId: participant.id, voteType: 'PRE_EVENT_SUPPORT' } }),
+      Comment.findMany({
+        where: { participantId: participant.id },
+        include: {
+          author: { select: { id: true, name: true, username: true, avatarUrl: true } },
+          event: { select: { id: true, name: true, slug: true } },
+          competition: { select: { id: true, name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+    ]);
+    const entryIds = registrations.flatMap((r) => r.competitions.map((c) => c.id));
+    const verifiedResultsCount = entryIds.length
+      ? await Result.count({ where: { registrationCompetitionId: { in: entryIds }, status: 'VERIFIED' } })
+      : 0;
+    const totalComments = await Comment.count({ where: { participantId: participant.id } });
+
+    res.json({
+      participant: {
+        ...participant,
+        user: publicUserFields(user),
+      },
+      stats: {
+        totalEvents: registrations.length,
+        totalCompetitions: entryIds.length,
+        totalVotesReceived: votesReceived,
+        totalComments,
+        verifiedResultsCount,
+      },
+      comments: commentsReceived,
+    });
   } catch (error) { next(error); }
 });
 

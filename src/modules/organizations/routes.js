@@ -1,16 +1,163 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import {
-  AuditLog, Category, Competition, Event, EventOrganization, EventRegistration, Organization,
-  OrganizationMember, Participant, RegistrationCompetition, Role, User, UserRole, prisma,
+  AuditLog, Category, Competition, Event, EventOrganization, EventRegistration, Order, Organization,
+  OrganizationMember, Participant, RegistrationCompetition, Role, Ticket, User, UserRole, prisma,
 } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 import { resolveEventPrice } from '../../shared/pricing.js';
+import {
+  generateInviteCode,
+  normalizeUsername,
+  parseAge,
+  parseAvatarUrl,
+  parseBio,
+  parseWeight,
+  publicUserFields,
+} from '../../shared/users.js';
 
 export const organizationUsersRouter = Router({ mergeParams: true });
 const canManageOrganization = (req, organizationId) =>
   hasRole(req, 'OWNER') || hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', organizationId);
+
+const csvCell = (value) => {
+  const str = value === undefined || value === null ? '' : String(value);
+  return `"${str.replaceAll('"', '""')}"`;
+};
+
+async function buildOrganizationRoster(organizationId) {
+  const [members, eventOrgs, registrations, orgOrders] = await Promise.all([
+    OrganizationMember.findMany({
+      where: { organizationId },
+      include: {
+        user: {
+          include: {
+            roles: { include: { role: true } },
+            participant: true,
+          },
+        },
+      },
+      orderBy: { joinedAt: 'desc' },
+    }),
+    EventOrganization.findMany({
+      where: { organizationId },
+      include: { event: { select: { id: true, name: true, slug: true, startAt: true } } },
+    }),
+    EventRegistration.findMany({
+      where: { eventOrganization: { organizationId } },
+      include: {
+        event: { select: { id: true, name: true, slug: true, startAt: true } },
+        participant: { include: { user: true } },
+        competitions: {
+          include: {
+            competition: { select: { id: true, name: true, type: true } },
+            category: { select: { id: true, name: true, code: true } },
+            orderItems: {
+              include: { order: { select: { id: true, orderNo: true, status: true, total: true, currency: true } } },
+            },
+          },
+        },
+        ticket: { select: { id: true, ticketNo: true, status: true, ticketType: true } },
+      },
+      orderBy: { registeredAt: 'desc' },
+    }),
+    Order.findMany({
+      where: {
+        items: { some: { type: 'TICKET' } },
+      },
+      include: {
+        event: { select: { id: true, name: true, slug: true, startAt: true } },
+        items: {
+          where: { type: 'TICKET' },
+          include: { ticket: { select: { id: true, ticketNo: true, status: true, userId: true } } },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    }),
+  ]);
+
+  const eoIds = new Set(eventOrgs.map((eo) => eo.id));
+  const relevantTicketOrders = orgOrders.filter((order) => {
+    const metaOrgId = order.metadata?.organizationId;
+    const metaEoId = order.metadata?.eventOrganizationId;
+    return metaOrgId === organizationId || (metaEoId && eoIds.has(metaEoId));
+  });
+
+  const ticketOrdersByUser = new Map();
+  for (const order of relevantTicketOrders) {
+    const holderId = order.metadata?.ticketHolderUserId ?? order.userId;
+    if (!ticketOrdersByUser.has(holderId)) ticketOrdersByUser.set(holderId, []);
+    ticketOrdersByUser.get(holderId).push(order);
+  }
+
+  const participants = registrations.map((reg) => {
+    const u = reg.participant?.user;
+    const orders = reg.competitions.flatMap((c) => c.orderItems.map((oi) => oi.order)).filter(Boolean);
+    const latestOrder = orders[0] ?? null;
+    return {
+      id: reg.id,
+      type: 'PARTICIPANT',
+      registrationNo: reg.registrationNo,
+      registrationStatus: reg.status,
+      registeredAt: reg.registeredAt,
+      userId: u?.id ?? reg.participant?.userId,
+      participantId: reg.participantId,
+      name: u?.name ?? reg.participant?.displayName ?? 'Participant',
+      username: u?.username ?? null,
+      age: u?.age ?? null,
+      weight: u?.weight ?? reg.participant?.weight ?? null,
+      email: u?.email ?? null,
+      phone: u?.phone ?? null,
+      event: reg.event ?? null,
+      competitions: reg.competitions.map((c) => ({
+        id: c.id,
+        competitionId: c.competitionId,
+        name: c.competition?.name ?? '',
+        type: c.competition?.type ?? '',
+        category: c.category?.name ?? null,
+        status: c.status,
+        entryFee: c.entryFee,
+        currency: c.currency,
+      })),
+      paymentStatus: latestOrder?.status ?? (reg.status === 'CONFIRMED' ? 'PAID' : 'PENDING'),
+      orderNo: latestOrder?.orderNo ?? null,
+      ticketNo: reg.ticket?.ticketNo ?? null,
+      ticketStatus: reg.ticket?.status ?? null,
+    };
+  });
+
+  const visitors = members
+    .filter((m) => m.user?.roles?.some((r) => r.role?.code === 'VISITOR'))
+    .map((m) => {
+      const u = m.user;
+      const userOrders = ticketOrdersByUser.get(u.id) ?? [];
+      const latestOrder = userOrders[0] ?? null;
+      const tickets = userOrders.flatMap((o) => o.items.map((i) => i.ticket).filter(Boolean));
+      return {
+        id: m.id,
+        type: 'VISITOR',
+        membershipStatus: m.status,
+        joinedAt: m.joinedAt,
+        userId: u.id,
+        name: u.name,
+        username: u.username ?? null,
+        age: u.age ?? null,
+        weight: u.weight ?? null,
+        email: u.email ?? null,
+        phone: u.phone ?? null,
+        event: latestOrder?.event ?? null,
+        paymentStatus: latestOrder?.status ?? 'NONE',
+        orderNo: latestOrder?.orderNo ?? null,
+        tickets: tickets.map((t) => ({ id: t.id, ticketNo: t.ticketNo, status: t.status })),
+        ticketNo: tickets.map((t) => t.ticketNo).join(', ') || null,
+        ticketStatus: tickets[0]?.status ?? null,
+      };
+    });
+
+  return { participants, visitors };
+}
 
 organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, res, next) => {
   try {
@@ -18,19 +165,51 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
     if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
     const organization = await Organization.findUnique({ where: { id: organizationId } });
     if (!organization || organization.status !== 'ACTIVE') throw new AppError('Active organization not found', 404);
-    const { name, email, phone, password, role } = req.body;
+    const { name, email, phone, username, password, age, weight, avatarUrl, bio, role } = req.body;
     if (!name || !password || password.length < 8 || (!email && !phone))
       throw new AppError('Name, contact, and an 8-character password are required', 422);
     if (!['PARTICIPANT', 'VISITOR'].includes(role))
       throw new AppError('Organization users must be PARTICIPANT or VISITOR accounts', 422);
+
+    const cleanUsername = normalizeUsername(username);
+    const cleanAge = parseAge(age);
+    const cleanWeight = parseWeight(weight);
+    const cleanAvatar = parseAvatarUrl(avatarUrl);
+    const cleanBio = parseBio(bio);
+
     const accountRole = await Role.findUnique({ where: { code: role } });
     if (!accountRole) throw new AppError('System roles have not been seeded', 503);
-    const user = await User.create({ data: { name, email: email ? String(email).toLowerCase() : undefined, phone, passwordHash: await bcrypt.hash(password, 12), status: 'ACTIVE' } });
+    const user = await User.create({
+      data: {
+        name: String(name).trim(),
+        username: cleanUsername ?? undefined,
+        email: email ? String(email).toLowerCase() : undefined,
+        phone,
+        age: cleanAge,
+        weight: cleanWeight,
+        avatarUrl: cleanAvatar,
+        bio: cleanBio,
+        passwordHash: await bcrypt.hash(password, 12),
+        status: 'ACTIVE',
+      },
+    });
     await UserRole.create({ data: { userId: user.id, roleId: accountRole.id, scopeType: 'GLOBAL' } });
     const membership = await OrganizationMember.create({ data: { organizationId, userId: user.id, status: 'ACTIVE' } });
-    const participant = role === 'PARTICIPANT' ? await Participant.create({ data: { userId: user.id, displayName: name } }) : null;
-    await AuditLog.create({ data: { actorUserId: req.user.id, entityType: 'User', entityId: user.id, action: 'ORGANIZATION_USER_CREATED', afterJson: { userId: user.id, organizationId, role, participantId: participant?.id ?? null } } });
-    res.status(201).json({ user: { id: user.id, name: user.name, email: user.email, phone: user.phone }, membership, participant });
+    const participant = role === 'PARTICIPANT'
+      ? await Participant.create({
+          data: { userId: user.id, displayName: user.name, weight: cleanWeight ?? undefined },
+        })
+      : null;
+    await AuditLog.create({
+      data: {
+        actorUserId: req.user.id,
+        entityType: 'User',
+        entityId: user.id,
+        action: 'ORGANIZATION_USER_CREATED',
+        afterJson: { userId: user.id, organizationId, role, participantId: participant?.id ?? null },
+      },
+    });
+    res.status(201).json({ user: publicUserFields(user), membership, participant });
   } catch (error) { next(error); }
 });
 
@@ -132,5 +311,128 @@ organizationUsersRouter.get('/:organizationId/events/:eventId/competitions', req
     const eoExists = await EventOrganization.findFirst({ where: { eventId, organizationId, status: 'APPROVED' } });
     if (!eoExists) throw new AppError('Organization is not approved for this event', 422);
     res.json(await Competition.findMany({ where: { eventId, status: { not: 'CANCELLED' } }, orderBy: { name: 'asc' } }));
+  } catch (error) { next(error); }
+});
+
+organizationUsersRouter.get('/:organizationId/invite', requireAuth, async (req, res, next) => {
+  try {
+    const { organizationId } = req.params;
+    if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
+    let org = await Organization.findUnique({ where: { id: organizationId } });
+    if (!org) throw new AppError('Organization not found', 404);
+    if (!org.inviteCode) {
+      org = await Organization.update({
+        where: { id: org.id },
+        data: { inviteCode: generateInviteCode(org.slug) },
+      });
+    }
+    res.json({
+      organizationId: org.id,
+      name: org.name,
+      slug: org.slug,
+      inviteCode: org.inviteCode,
+      invitePath: `/join/${org.inviteCode}`,
+    });
+  } catch (error) { next(error); }
+});
+
+organizationUsersRouter.post('/:organizationId/invite/regenerate', requireAuth, async (req, res, next) => {
+  try {
+    const { organizationId } = req.params;
+    if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
+    const existing = await Organization.findUnique({ where: { id: organizationId } });
+    if (!existing) throw new AppError('Organization not found', 404);
+    const org = await Organization.update({
+      where: { id: existing.id },
+      data: { inviteCode: generateInviteCode(existing.slug) },
+    });
+    res.json({
+      organizationId: org.id,
+      name: org.name,
+      slug: org.slug,
+      inviteCode: org.inviteCode,
+      invitePath: `/join/${org.inviteCode}`,
+    });
+  } catch (error) { next(error); }
+});
+
+organizationUsersRouter.get('/:organizationId/roster', requireAuth, async (req, res, next) => {
+  try {
+    const { organizationId } = req.params;
+    if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
+    const org = await Organization.findUnique({ where: { id: organizationId } });
+    if (!org) throw new AppError('Organization not found', 404);
+    const roster = await buildOrganizationRoster(organizationId);
+    res.json({ organization: { id: org.id, name: org.name, slug: org.slug }, ...roster });
+  } catch (error) { next(error); }
+});
+
+organizationUsersRouter.get('/:organizationId/roster/export', requireAuth, async (req, res, next) => {
+  try {
+    const { organizationId } = req.params;
+    if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
+    const org = await Organization.findUnique({ where: { id: organizationId } });
+    if (!org) throw new AppError('Organization not found', 404);
+    const { participants, visitors } = await buildOrganizationRoster(organizationId);
+
+    const headers = [
+      'Role',
+      'Name',
+      'Username',
+      'Age',
+      'Weight (kg)',
+      'Email',
+      'Phone',
+      'Event',
+      'Competitions',
+      'Registration / Membership Status',
+      'Payment Status',
+      'Order No',
+      'Ticket No',
+      'Ticket Status',
+      'Registered / Joined At',
+    ];
+    const rows = [
+      ...participants.map((p) => [
+        'Participant',
+        p.name,
+        p.username ?? '',
+        p.age ?? '',
+        p.weight ?? '',
+        p.email ?? '',
+        p.phone ?? '',
+        p.event?.name ?? '',
+        p.competitions.map((c) => c.name).filter(Boolean).join('; '),
+        p.registrationStatus,
+        p.paymentStatus,
+        p.orderNo ?? '',
+        p.ticketNo ?? '',
+        p.ticketStatus ?? '',
+        p.registeredAt ? new Date(p.registeredAt).toISOString() : '',
+      ]),
+      ...visitors.map((v) => [
+        'Visitor',
+        v.name,
+        v.username ?? '',
+        v.age ?? '',
+        v.weight ?? '',
+        v.email ?? '',
+        v.phone ?? '',
+        v.event?.name ?? '',
+        'Visitor Pass',
+        v.membershipStatus,
+        v.paymentStatus,
+        v.orderNo ?? '',
+        v.ticketNo ?? '',
+        v.ticketStatus ?? '',
+        v.joinedAt ? new Date(v.joinedAt).toISOString() : '',
+      ]),
+    ];
+
+    const csv = `\uFEFF${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')}`;
+    const safeSlug = org.slug.replace(/[^a-z0-9-_]/gi, '-');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}-roster.csv"`);
+    res.status(200).send(csv);
   } catch (error) { next(error); }
 });

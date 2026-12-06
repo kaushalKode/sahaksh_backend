@@ -1,9 +1,10 @@
 import { Router } from 'express';
-import { Competition, EventRegistration, RegistrationCompetition, Vote } from '../../models/index.js';
-import { requireAuth, hasRole } from '../../shared/auth.js';
+import { Comment, Competition, EventRegistration, RegistrationCompetition, Vote } from '../../models/index.js';
+import { requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 
 export const votingRouter = Router({ mergeParams: true });
+export const myFeedbackRouter = Router();
 
 async function castVote(req, res, next, type) {
   try {
@@ -78,3 +79,122 @@ votingRouter.post('/:competitionId/support', requireAuth, (req, res, next) =>
 votingRouter.post('/:competitionId/live-vote', requireAuth, (req, res, next) =>
   castVote(req, res, next, 'LIVE_SCORE'),
 );
+
+votingRouter.get('/:competitionId/comments', async (req, res, next) => {
+  try {
+    const competition = await Competition.findFirst({
+      where: { id: req.params.competitionId, eventId: req.params.eventId },
+    });
+    if (!competition) throw new AppError('Competition not found', 404);
+    const where = {
+      eventId: req.params.eventId,
+      competitionId: competition.id,
+      ...(req.query.participantId ? { participantId: String(req.query.participantId) } : {}),
+    };
+    const comments = await Comment.findMany({
+      where,
+      include: {
+        author: { select: { id: true, name: true, username: true, avatarUrl: true } },
+        participant: {
+          select: {
+            id: true,
+            displayName: true,
+            user: { select: { id: true, name: true, username: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json(comments);
+  } catch (error) { next(error); }
+});
+
+votingRouter.post('/:competitionId/comments', requireAuth, async (req, res, next) => {
+  try {
+    const { participantId, body } = req.body;
+    const text = typeof body === 'string' ? body.trim() : '';
+    if (!participantId || !text || text.length > 1000) {
+      throw new AppError('participantId and a comment body (1-1000 characters) are required', 422);
+    }
+    const competition = await Competition.findFirst({
+      where: { id: req.params.competitionId, eventId: req.params.eventId },
+    });
+    if (!competition) throw new AppError('Competition not found', 404);
+
+    const registrations = await EventRegistration.findMany({
+      where: { eventId: req.params.eventId, participantId },
+      select: { id: true },
+    });
+    const registrationIds = registrations.map((r) => r.id);
+    if (!registrationIds.length) {
+      throw new AppError('Participant is not entered in this competition', 422);
+    }
+    const entryExists = await RegistrationCompetition.findFirst({
+      where: { eventRegistrationId: { in: registrationIds }, competitionId: competition.id },
+    });
+    if (!entryExists) throw new AppError('Participant is not entered in this competition', 422);
+
+    const comment = await Comment.create({
+      data: {
+        authorUserId: req.user.id,
+        eventId: req.params.eventId,
+        competitionId: competition.id,
+        participantId,
+        body: text,
+      },
+      include: {
+        author: { select: { id: true, name: true, username: true, avatarUrl: true } },
+        participant: {
+          select: {
+            id: true,
+            displayName: true,
+            user: { select: { id: true, name: true, username: true } },
+          },
+        },
+      },
+    });
+    res.status(201).json(comment);
+  } catch (error) { next(error); }
+});
+
+myFeedbackRouter.get('/votes/me', requireAuth, async (req, res, next) => {
+  try {
+    const votes = await Vote.findMany({
+      where: { voterUserId: req.user.id },
+      include: {
+        event: { select: { id: true, name: true, slug: true, status: true, startAt: true } },
+        competition: { select: { id: true, name: true, slug: true, type: true } },
+        participant: {
+          select: {
+            id: true,
+            displayName: true,
+            user: { select: { id: true, name: true, username: true, avatarUrl: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json(votes);
+  } catch (error) { next(error); }
+});
+
+myFeedbackRouter.get('/comments/me', requireAuth, async (req, res, next) => {
+  try {
+    const comments = await Comment.findMany({
+      where: { authorUserId: req.user.id },
+      include: {
+        event: { select: { id: true, name: true, slug: true, status: true, startAt: true } },
+        competition: { select: { id: true, name: true, slug: true, type: true } },
+        participant: {
+          select: {
+            id: true,
+            displayName: true,
+            user: { select: { id: true, name: true, username: true, avatarUrl: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json(comments);
+  } catch (error) { next(error); }
+});

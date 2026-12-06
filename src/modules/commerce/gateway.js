@@ -56,12 +56,15 @@ export function getPaymentGateway() {
 }
 
 async function confirmParticipantEntries(tx, order, competitionItems) {
-  if (!competitionItems.length) return;
+  if (!competitionItems.length) return [];
   const entryIds = competitionItems.map((item) => item.registrationCompetitionId).filter(Boolean);
   await tx.registrationCompetition.updateMany({ where: { id: { in: entryIds } }, data: { status: 'CONFIRMED' } });
   const entries = await tx.registrationCompetition.findMany({ where: { id: { in: entryIds } } });
   const registrationIds = [...new Set(entries.map((e) => e.eventRegistrationId))];
-  const registrations = await tx.eventRegistration.findMany({ where: { id: { in: registrationIds } } });
+  const registrations = await tx.eventRegistration.findMany({
+    where: { id: { in: registrationIds } },
+    include: { participant: true },
+  });
 
   for (const registration of registrations) {
     const eventOrganization = await tx.eventOrganization.findUnique({ where: { id: registration.eventOrganizationId } });
@@ -93,6 +96,31 @@ async function confirmParticipantEntries(tx, order, competitionItems) {
     where: { id: { in: registrations.map((r) => r.id) }, status: 'PENDING' },
     data: { status: 'CONFIRMED' },
   });
+
+  const issuedParticipantTickets = [];
+  for (const registration of registrations) {
+    const holderUserId = registration.participant?.userId;
+    if (!holderUserId || typeof tx.ticket?.findUnique !== 'function' || typeof tx.ticket?.create !== 'function') {
+      continue;
+    }
+    let ticket = await tx.ticket.findUnique({ where: { eventRegistrationId: registration.id } });
+    if (!ticket) {
+      ticket = await tx.ticket.create({
+        data: {
+          ticketNo: refNo('TKT'),
+          qrToken: generateQrToken(),
+          ticketType: 'PARTICIPANT',
+          eventId: order.eventId,
+          userId: holderUserId,
+          eventRegistrationId: registration.id,
+          status: 'VALID',
+        },
+      });
+    }
+    const { qrToken: _hidden, ...publicTicket } = ticket;
+    issuedParticipantTickets.push(publicTicket);
+  }
+  return issuedParticipantTickets;
 }
 
 async function issueTicketsAndVisitorCommission(tx, order, ticketItems) {
@@ -107,6 +135,7 @@ async function issueTicketsAndVisitorCommission(tx, order, ticketItems) {
         data: {
           ticketNo: refNo('TKT'),
           qrToken: generateQrToken(),
+          ticketType: 'VISITOR',
           eventId: order.eventId,
           userId: holderUserId,
           orderItemId: item.id,
@@ -189,8 +218,9 @@ export async function captureOrderPayment(orderId, { provider, providerPaymentId
     const competitionItems = items.filter((item) => item.type === 'COMPETITION_ENTRY');
     const ticketItems = items.filter((item) => item.type === 'TICKET');
 
-    await confirmParticipantEntries(tx, order, competitionItems);
-    const tickets = await issueTicketsAndVisitorCommission(tx, order, ticketItems);
+    const participantTickets = await confirmParticipantEntries(tx, order, competitionItems);
+    const visitorTickets = await issueTicketsAndVisitorCommission(tx, order, ticketItems);
+    const tickets = [...participantTickets, ...visitorTickets];
     await tx.order.update({ where: { id: order.id }, data: { status: 'PAID' } });
 
     return { payment, tickets };

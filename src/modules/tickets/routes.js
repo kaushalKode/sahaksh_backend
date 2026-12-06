@@ -10,14 +10,75 @@ const qrToken = () => crypto.randomBytes(32).toString('base64url');
 const canManageEvent = (req, eventId) =>
   hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId) || hasRole(req, 'OWNER');
 
+const ticketSelectFields = {
+  id: true,
+  ticketNo: true,
+  ticketType: true,
+  eventId: true,
+  userId: true,
+  orderItemId: true,
+  eventRegistrationId: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true,
+  user: {
+    select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true },
+  },
+  event: {
+    select: {
+      id: true, name: true, slug: true, startAt: true, endAt: true,
+      venueName: true, venueAddress: true, venueCity: true, status: true,
+    },
+  },
+  eventRegistration: {
+    select: {
+      id: true,
+      registrationNo: true,
+      status: true,
+      eventOrganization: { select: { organization: { select: { id: true, name: true, slug: true } } } },
+      competitions: {
+        where: { status: { in: ['PENDING', 'CONFIRMED'] } },
+        select: {
+          id: true,
+          status: true,
+          competition: { select: { id: true, name: true, slug: true, type: true } },
+          category: { select: { id: true, name: true, code: true } },
+        },
+      },
+    },
+  },
+};
+
+function formatTicketResponse(ticket, includeQr = false) {
+  if (!ticket) return null;
+  const { qrToken: token, user, eventRegistration, ...rest } = ticket;
+  const formatted = {
+    ...rest,
+    ticketType: rest.ticketType ?? (rest.eventRegistrationId ? 'PARTICIPANT' : 'VISITOR'),
+    holder: user ?? undefined,
+    organization: eventRegistration?.eventOrganization?.organization ?? undefined,
+    registrationNo: eventRegistration?.registrationNo ?? undefined,
+    competitions: eventRegistration?.competitions?.map((entry) => ({
+      id: entry.competition?.id ?? entry.id,
+      name: entry.competition?.name,
+      type: entry.competition?.type,
+      status: entry.status,
+      category: entry.category ?? null,
+    })),
+  };
+  if (includeQr) formatted.qrToken = token;
+  return formatted;
+}
+
 async function loadTicketForAccess(req, ticketId, includeQr = false) {
-  const ticket = await Ticket.findUnique({ where: { id: ticketId } });
+  const ticket = await Ticket.findUnique({
+    where: { id: ticketId },
+    select: { ...ticketSelectFields, qrToken: includeQr },
+  });
   if (!ticket) throw new AppError('Ticket not found', 404);
   if (!canManageEvent(req, ticket.eventId) && ticket.userId !== req.user.id)
     throw new AppError('Insufficient permission', 403);
-  // Strip qrToken unless explicitly requested
-  if (!includeQr) delete ticket.qrToken;
-  return ticket;
+  return formatTicketResponse(ticket, includeQr);
 }
 
 ticketsRouter.post('/tickets', requireAuth, async (req, res, next) => {
@@ -44,13 +105,9 @@ ticketsRouter.get('/tickets/me', requireAuth, async (req, res, next) => {
     const tickets = await Ticket.findMany({
       where: { userId: req.user.id },
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true, ticketNo: true, eventId: true, userId: true,
-        orderItemId: true, status: true, createdAt: true, updatedAt: true,
-        event: { select: { id: true, name: true, slug: true, startAt: true, endAt: true, venueName: true, venueCity: true, status: true } },
-      },
+      select: ticketSelectFields,
     });
-    res.json(tickets);
+    res.json(tickets.map((t) => formatTicketResponse(t, false)));
   } catch (error) { next(error); }
 });
 
@@ -61,7 +118,18 @@ ticketsRouter.get('/tickets/:ticketId', requireAuth, async (req, res, next) => {
 ticketsRouter.get('/tickets/:ticketId/qr', requireAuth, async (req, res, next) => {
   try {
     const ticket = await loadTicketForAccess(req, req.params.ticketId, true);
-    res.json({ ticketId: ticket.id, ticketNo: ticket.ticketNo, qrToken: ticket.qrToken, status: ticket.status });
+    res.json({
+      ticketId: ticket.id,
+      ticketNo: ticket.ticketNo,
+      ticketType: ticket.ticketType,
+      qrToken: ticket.qrToken,
+      status: ticket.status,
+      holder: ticket.holder,
+      event: ticket.event,
+      organization: ticket.organization,
+      registrationNo: ticket.registrationNo,
+      competitions: ticket.competitions,
+    });
   } catch (error) { next(error); }
 });
 
@@ -88,13 +156,11 @@ ticketsRouter.post('/tickets/:ticketId/checkin', requireAuth, async (req, res, n
 ticketsRouter.get('/events/:eventId/tickets', requireAuth, async (req, res, next) => {
   try {
     if (!canManageEvent(req, req.params.eventId)) throw new AppError('Insufficient permission', 403);
-    res.json(await Ticket.findMany({
+    const tickets = await Ticket.findMany({
       where: { eventId: req.params.eventId },
-      select: {
-        id: true, ticketNo: true, eventId: true, userId: true,
-        orderItemId: true, status: true, createdAt: true, updatedAt: true,
-      },
-    }));
+      select: ticketSelectFields,
+    });
+    res.json(tickets.map((t) => formatTicketResponse(t, false)));
   } catch (error) { next(error); }
 });
 

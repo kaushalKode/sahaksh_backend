@@ -3,6 +3,7 @@ import { AuditLog, Competition, Event, EventOrganization, Organization, Organiza
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
 import { normalizeDateFields, parseDateInput, validateCompetitionDates, validateEventDates } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
+import { generateInviteCode } from '../../shared/users.js';
 
 export const managementRouter = Router();
 const eventAdmin = (req, eventId) => hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId);
@@ -24,7 +25,9 @@ managementRouter.post('/organizations', requireAuth, async (req, res, next) => {
     if (!orgAdmin || orgAdmin.status !== 'ACTIVE') throw new AppError('Active organization admin user not found', 404);
     if (!orgAdminRole) throw new AppError('System roles have not been seeded', 503);
 
-    const organization = await Organization.create({ data: pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']) });
+    const orgData = pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']);
+    orgData.inviteCode = generateInviteCode(orgData.slug);
+    const organization = await Organization.create({ data: orgData });
     let eventOrganization, orgAdminAssignment, membership;
     try {
       eventOrganization = await EventOrganization.create({ data: { eventId: event.id, organizationId: organization.id, status: 'PENDING' } });

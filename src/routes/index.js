@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { authRouter } from '../modules/auth/routes.js';
-import { votingRouter } from '../modules/voting/routes.js';
+import { myFeedbackRouter, votingRouter } from '../modules/voting/routes.js';
 import { registrationRouter } from '../modules/registrations/routes.js';
 import { commerceRouter } from '../modules/commerce/routes.js';
 import { managementRouter } from '../modules/management/routes.js';
@@ -18,6 +18,7 @@ const authRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardH
 apiRouter.get('/health', (_req, res) => res.status(200).json({ status: 'ok' }));
 apiRouter.use('/auth', authRateLimit, authRouter);
 apiRouter.use('/events/:eventId/competitions', votingRouter);
+apiRouter.use('/', myFeedbackRouter);
 apiRouter.use('/events/:eventId/registrations', registrationRouter);
 apiRouter.use('/events/:eventId/pricing', pricingRouter);
 apiRouter.use('/organizations', organizationUsersRouter);

@@ -30,6 +30,7 @@ export const Checkin                 = prisma.checkin;
 export const Result                  = prisma.result;
 export const ResultAttempt           = prisma.resultAttempt;
 export const Vote                    = prisma.vote;
+export const Comment                 = prisma.comment;
 export const Commission              = prisma.commission;
 export const Media                   = prisma.media;
 export const AuditLog                = prisma.auditLog;
@@ -39,5 +40,5 @@ export const ALL_MODELS = {
   Event, EventOrganization, Participant, EventRegistration,
   Competition, Category, RegistrationCompetition, EventPricing,
   Order, OrderItem, Payment, Refund, Ticket, Checkin,
-  Result, ResultAttempt, Vote, Commission, Media, AuditLog,
+  Result, ResultAttempt, Vote, Comment, Commission, Media, AuditLog,
 };

@@ -421,6 +421,10 @@ commerceRouter.post('/refunds/:refundId/process', requireAuth, async (req, res, 
           where: { id: refundedEntry.eventRegistrationId },
           data: { status: 'REFUNDED' },
         });
+        await Ticket.updateMany({
+          where: { eventRegistrationId: refundedEntry.eventRegistrationId },
+          data: { status: 'REFUNDED' },
+        });
       }
       const refundedRegistration = await EventRegistration.findUnique({
         where: { id: refundedEntry.eventRegistrationId },

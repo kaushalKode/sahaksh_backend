@@ -12,10 +12,15 @@ datasource db {
 
 model User {
   id            String   @id @default(uuid()) @db.VarChar(36)
+  username      String?  @unique @db.VarChar(60)
   email         String?  @unique @db.VarChar(255)
   phone         String?  @unique @db.VarChar(30)
   passwordHash  String   @db.VarChar(255)
   name          String   @db.VarChar(120)
+  age           Int?
+  weight        Float?
+  avatarUrl     String?  @db.VarChar(2048)
+  bio           String?  @db.VarChar(1000)
   tokenVersion  Int      @default(0)
   status        UserStatus @default(ACTIVE)
   createdAt     DateTime @default(now())
@@ -28,6 +33,7 @@ model User {
   orders              Order[]
   tickets             Ticket[]
   votes               Vote[]
+  comments            Comment[]
   initiatedRefunds    Refund[]             @relation("RefundInitiatedBy")
   approvedRefunds     Refund[]             @relation("RefundApprovedBy")
   refunds             Refund[]             @relation("RefundUserId")
@@ -95,6 +101,7 @@ model Organization {
   id           String             @id @default(uuid()) @db.VarChar(36)
   name         String             @db.VarChar(160)
   slug         String             @unique @db.VarChar(160)
+  inviteCode   String?            @unique @db.VarChar(64)
   type         OrganizationType   @default(GYM)
   contactEmail String?            @db.VarChar(255)
   contactPhone String?            @db.VarChar(30)
@@ -170,6 +177,7 @@ model Event {
   tickets            Ticket[]
   checkins           Checkin[]
   votes              Vote[]
+  comments           Comment[]
   media              Media[]
   pricings           EventPricing[]
 
@@ -217,6 +225,7 @@ model Participant {
   displayName      String?  @db.VarChar(120)
   dateOfBirth      DateTime?
   gender           Gender?
+  weight           Float?
   emergencyName    String?  @db.VarChar(120)
   emergencyPhone   String?  @db.VarChar(30)
   profile          Json?
@@ -226,6 +235,7 @@ model Participant {
   user          User                @relation(fields: [userId], references: [id])
   registrations EventRegistration[]
   votes         Vote[]
+  comments      Comment[]
   orderItems    OrderItem[]
   refunds       Refund[]
   commissions   Commission[]
@@ -260,6 +270,7 @@ model EventRegistration {
   registrar         User              @relation("RegisteredBy", fields: [registeredBy], references: [id])
 
   competitions RegistrationCompetition[]
+  ticket       Ticket?
 
   @@unique([eventId, participantId])
   @@index([eventId])
@@ -297,6 +308,7 @@ model Competition {
 
   registrationCompetitions RegistrationCompetition[]
   votes                    Vote[]
+  comments                 Comment[]
   pricings                 EventPricing[]
 
   @@unique([eventId, slug])
@@ -533,22 +545,30 @@ enum RefundStatus {
 }
 
 model Ticket {
-  id          String       @id @default(uuid()) @db.VarChar(36)
-  ticketNo    String       @unique @db.VarChar(100)
-  qrToken     String       @unique @db.VarChar(255)
-  eventId     String       @db.VarChar(36)
-  userId      String       @db.VarChar(36)
-  orderItemId String       @unique @db.VarChar(36)
-  status      TicketStatus @default(VALID)
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id                  String       @id @default(uuid()) @db.VarChar(36)
+  ticketNo            String       @unique @db.VarChar(100)
+  qrToken             String       @unique @db.VarChar(255)
+  ticketType          TicketType   @default(VISITOR)
+  eventId             String       @db.VarChar(36)
+  userId              String       @db.VarChar(36)
+  orderItemId         String?      @unique @db.VarChar(36)
+  eventRegistrationId String?      @unique @db.VarChar(36)
+  status              TicketStatus @default(VALID)
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
 
-  event     Event     @relation(fields: [eventId], references: [id])
-  user      User      @relation(fields: [userId], references: [id])
-  orderItem OrderItem @relation(fields: [orderItemId], references: [id])
-  checkin   Checkin?
+  event             Event              @relation(fields: [eventId], references: [id])
+  user              User               @relation(fields: [userId], references: [id])
+  orderItem         OrderItem?         @relation(fields: [orderItemId], references: [id])
+  eventRegistration EventRegistration? @relation(fields: [eventRegistrationId], references: [id])
+  checkin           Checkin?
 
   @@map("tickets")
+}
+
+enum TicketType {
+  VISITOR
+  PARTICIPANT
 }
 
 enum TicketStatus {
@@ -647,6 +667,27 @@ model Vote {
 enum VoteType {
   PRE_EVENT_SUPPORT
   LIVE_SCORE
+}
+
+model Comment {
+  id            String   @id @default(uuid()) @db.VarChar(36)
+  authorUserId  String   @db.VarChar(36)
+  eventId       String   @db.VarChar(36)
+  competitionId String?  @db.VarChar(36)
+  participantId String   @db.VarChar(36)
+  body          String   @db.VarChar(1000)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  author      User         @relation(fields: [authorUserId], references: [id])
+  event       Event        @relation(fields: [eventId], references: [id])
+  competition Competition? @relation(fields: [competitionId], references: [id])
+  participant Participant  @relation(fields: [participantId], references: [id])
+
+  @@index([participantId])
+  @@index([authorUserId])
+  @@index([eventId, competitionId])
+  @@map("comments")
 }
 
 model Commission {
