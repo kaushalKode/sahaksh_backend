@@ -1,11 +1,12 @@
 import { Router } from 'express';
+import bcrypt from 'bcryptjs';
 import {
   Category, Comment, Commission, Competition, Event, EventOrganization, EventRegistration,
   Order, Organization, OrganizationMember, Participant, Payment, Refund,
-  RegistrationCompetition, Result, Ticket, User, Vote,
+  RegistrationCompetition, Result, SiteSettings, Ticket, User, Vote,
 } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
-import { normalizeDateFields, validateCompetitionDates } from '../../shared/dates.js';
+import { normalizeDateFields, validateCompetitionDates, validateLiveVoteRange } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
 import {
   normalizeUsername,
@@ -15,6 +16,11 @@ import {
   parseWeight,
   publicUserFields,
 } from '../../shared/users.js';
+import {
+  assertNoWeightOverlap,
+  parseCategoryWeightBounds,
+  validateCategoryWeightOrder,
+} from '../../shared/categories.js';
 
 export const coreRouter = Router();
 const isOwner = (req) => hasRole(req, 'OWNER');
@@ -23,6 +29,21 @@ const orgManager = (req, organizationId) => isOwner(req) || hasRole(req, 'ORG_AD
 const mustEventManager = (req, eventId) => { if (!eventManager(req, eventId)) throw new AppError('Insufficient permission', 403); };
 const mustOrgManager = (req, organizationId) => { if (!orgManager(req, organizationId)) throw new AppError('Insufficient permission', 403); };
 const pick = (body, fields) => Object.fromEntries(Object.entries(body).filter(([key]) => fields.includes(key)));
+
+function parseSocialUrl(value, field) {
+  if (value === undefined) return undefined;
+  if (value === null || String(value).trim() === '') return null;
+  const url = String(value).trim();
+  try {
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('unsupported protocol');
+  } catch {
+    throw new AppError(`${field} must be a valid http(s) URL`, 422);
+  }
+  return url;
+}
+
+const siteSocialFields = ['facebookUrl', 'instagramUrl', 'youtubeUrl'];
 
 async function mustParticipantAccess(req, participantId) {
   const participant = await Participant.findUnique({ where: { id: participantId } });
@@ -47,6 +68,9 @@ coreRouter.patch('/users/me', requireAuth, async (req, res, next) => {
     if ('weight' in req.body) data.weight = parseWeight(req.body.weight);
     if ('avatarUrl' in req.body) data.avatarUrl = parseAvatarUrl(req.body.avatarUrl);
     if ('bio' in req.body) data.bio = parseBio(req.body.bio);
+    if ('facebookUrl' in req.body) data.facebookUrl = req.body.facebookUrl ? String(req.body.facebookUrl).trim() : null;
+    if ('instagramUrl' in req.body) data.instagramUrl = req.body.instagramUrl ? String(req.body.instagramUrl).trim() : null;
+    if ('whatsappNumber' in req.body) data.whatsappNumber = req.body.whatsappNumber ? String(req.body.whatsappNumber).trim() : null;
 
     const user = await User.update({ where: { id: req.user.id }, data });
     if (data.weight !== undefined || data.name !== undefined) {
@@ -61,6 +85,53 @@ coreRouter.patch('/users/me', requireAuth, async (req, res, next) => {
       }
     }
     res.json(publicUserFields(user));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/settings', requireAuth, async (req, res, next) => {
+  try {
+    if (!isOwner(req)) throw new AppError('Only the Owner can view site settings', 403);
+    const settings = await SiteSettings.findUnique({ where: { id: 'global' } });
+    res.json({
+      facebookUrl: settings?.facebookUrl ?? null,
+      instagramUrl: settings?.instagramUrl ?? null,
+      youtubeUrl: settings?.youtubeUrl ?? null,
+    });
+  } catch (error) { next(error); }
+});
+
+coreRouter.patch('/settings', requireAuth, async (req, res, next) => {
+  try {
+    if (!isOwner(req)) throw new AppError('Only the Owner can update site settings', 403);
+    const data = {};
+    for (const field of siteSocialFields) {
+      if (field in req.body) data[field] = parseSocialUrl(req.body[field], field);
+    }
+    if (!Object.keys(data).length) throw new AppError('At least one social media link is required', 422);
+    const settings = await SiteSettings.upsert({
+      where: { id: 'global' },
+      create: { id: 'global', ...data },
+      update: data,
+    });
+    res.json({
+      facebookUrl: settings.facebookUrl ?? null,
+      instagramUrl: settings.instagramUrl ?? null,
+      youtubeUrl: settings.youtubeUrl ?? null,
+    });
+  } catch (error) { next(error); }
+});
+
+coreRouter.patch('/users/me/password', requireAuth, async (req, res, next) => {
+  try {
+    const currentPassword = String(req.body.currentPassword ?? '');
+    const newPassword = String(req.body.newPassword ?? '');
+    const confirmPassword = String(req.body.confirmPassword ?? '');
+    if (!currentPassword || !newPassword) throw new AppError('Current and new passwords are required', 422);
+    if (newPassword.length < 8) throw new AppError('New password must be at least 8 characters', 422);
+    if (newPassword !== confirmPassword) throw new AppError('New password and confirmation do not match', 422);
+    if (!(await bcrypt.compare(currentPassword, req.user.passwordHash))) throw new AppError('Current password is incorrect', 422);
+    await User.update({ where: { id: req.user.id }, data: { passwordHash: await bcrypt.hash(newPassword, 12), tokenVersion: { increment: 1 } } });
+    res.json({ status: 'password-updated' });
   } catch (error) { next(error); }
 });
 
@@ -133,7 +204,7 @@ coreRouter.patch('/organizations/:organizationId', requireAuth, async (req, res,
     mustOrgManager(req, req.params.organizationId);
     const organization = await Organization.update({
       where: { id: req.params.organizationId },
-      data: pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']),
+      data: pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'facebookUrl', 'instagramUrl', 'whatsappNumber', 'googleMapsUrl', 'address', 'status']),
     });
     if (!organization) throw new AppError('Organization not found', 404);
     res.json(organization);
@@ -277,7 +348,11 @@ coreRouter.get('/events/:eventId/organizations', requireAuth, async (req, res, n
 coreRouter.get('/events/:eventId/competitions', requireAuth, async (req, res, next) => {
   try {
     mustEventManager(req, req.params.eventId);
-    res.json(await Competition.findMany({ where: { eventId: req.params.eventId } }));
+    res.json(await Competition.findMany({
+      where: { eventId: req.params.eventId },
+      include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+      orderBy: { name: 'asc' },
+    }));
   } catch (error) { next(error); }
 });
 
@@ -286,8 +361,53 @@ coreRouter.get('/events/:eventId/registrations', requireAuth, async (req, res, n
     mustEventManager(req, req.params.eventId);
     res.json(await EventRegistration.findMany({
       where: { eventId: req.params.eventId },
-      include: { participant: true, eventOrganization: true },
+      include: {
+        participant: { include: { user: { select: { id: true, name: true, username: true, age: true, weight: true } } } },
+        eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true } } } },
+        competitions: {
+          include: {
+            competition: { select: { id: true, name: true, slug: true, type: true } },
+            category: true,
+          },
+        },
+      },
     }));
+  } catch (error) { next(error); }
+});
+
+coreRouter.get('/events/:eventId/weigh-ins', requireAuth, async (req, res, next) => {
+  try {
+    mustEventManager(req, req.params.eventId);
+    const { weighInStatus, competitionId, categoryId } = req.query;
+    const where = {
+      status: { in: ['PENDING', 'CONFIRMED'] },
+      eventRegistration: { eventId: req.params.eventId },
+      ...(weighInStatus ? { weighInStatus: String(weighInStatus).toUpperCase() } : {}),
+      ...(competitionId ? { competitionId: String(competitionId) } : {}),
+      ...(categoryId ? { categoryId: String(categoryId) } : {}),
+    };
+    const entries = await RegistrationCompetition.findMany({
+      where,
+      include: {
+        category: true,
+        weighedByUser: { select: { id: true, name: true } },
+        competition: {
+          include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+        },
+        eventRegistration: {
+          include: {
+            eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true } } } },
+            participant: {
+              include: {
+                user: { select: { id: true, name: true, username: true, age: true, weight: true } },
+              },
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    res.json(entries);
   } catch (error) { next(error); }
 });
 
@@ -462,7 +582,10 @@ coreRouter.get('/participants/:participantId/results', requireAuth, async (req, 
 // --- Competitions ---
 coreRouter.get('/competitions/:competitionId', requireAuth, async (req, res, next) => {
   try {
-    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    const competition = await Competition.findUnique({
+      where: { id: req.params.competitionId },
+      include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+    });
     if (!competition) throw new AppError('Competition not found', 404);
     mustEventManager(req, competition.eventId);
     res.json(competition);
@@ -475,6 +598,7 @@ coreRouter.patch('/competitions/:competitionId', requireAuth, async (req, res, n
     if (!competition) throw new AppError('Competition not found', 404);
     mustEventManager(req, competition.eventId);
     const data = pick(req.body, ['name', 'slug', 'type', 'rules', 'votingEnabled', 'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt', 'liveVoteMin', 'liveVoteMax', 'status']);
+    validateLiveVoteRange(data.liveVoteMin ?? competition.liveVoteMin, data.liveVoteMax ?? competition.liveVoteMax);
     normalizeDateFields(data, ['preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt']);
     validateCompetitionDates({
       preVoteOpenAt: 'preVoteOpenAt' in data ? data.preVoteOpenAt : competition.preVoteOpenAt,
@@ -504,9 +628,22 @@ coreRouter.get('/competitions/:competitionId/registrations', requireAuth, async 
     const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
     if (!competition) throw new AppError('Competition not found', 404);
     mustEventManager(req, competition.eventId);
+    const { categoryId, weighInStatus } = req.query;
     res.json(await RegistrationCompetition.findMany({
-      where: { competitionId: competition.id },
-      include: { eventRegistration: { include: { participant: true } }, category: true },
+      where: {
+        competitionId: competition.id,
+        ...(categoryId ? { categoryId: String(categoryId) } : {}),
+        ...(weighInStatus ? { weighInStatus: String(weighInStatus).toUpperCase() } : {}),
+      },
+      include: {
+        eventRegistration: {
+          include: {
+            participant: { include: { user: { select: { id: true, name: true, username: true, age: true, weight: true } } } },
+          },
+        },
+        category: true,
+        weighedByUser: { select: { id: true, name: true } },
+      },
     }));
   } catch (error) { next(error); }
 });
@@ -535,26 +672,80 @@ coreRouter.get('/competitions/:competitionId/votes', requireAuth, async (req, re
         WHERE competitionId = ${competition.id} AND voteType = 'PRE_EVENT_SUPPORT'
         GROUP BY participantId`,
       prisma.$queryRaw`
-        SELECT competitionId AS _id, AVG(voteValue) AS average, COUNT(*) AS votes
+        SELECT participantId AS _id, AVG(voteValue) AS average, SUM(voteValue) AS total, COUNT(*) AS votes
         FROM votes
         WHERE competitionId = ${competition.id} AND voteType = 'LIVE_SCORE'
-        GROUP BY competitionId`,
+        GROUP BY participantId`,
     ]);
-    res.json({ supports, liveAudienceScores: liveScores });
+    // MySQL/Prisma returns COUNT aggregates as BigInt. Convert all aggregate
+    // values before handing them to Express, whose JSON serializer cannot
+    // encode BigInt values.
+    const safeSupports = supports.map((row) => ({
+      ...row,
+      supports: Number(row.supports ?? 0),
+    }));
+    const safeLiveScores = liveScores.map((row) => ({
+      ...row,
+      average: row.average == null ? null : Number(row.average),
+      total: Number(row.total ?? 0),
+      votes: Number(row.votes ?? 0),
+    }));
+    const count = safeLiveScores.reduce((sum, row) => sum + row.votes, 0);
+    const total = safeLiveScores.reduce((sum, row) => sum + row.total, 0);
+    res.json({ supports: safeSupports, liveAudienceScores: safeLiveScores, competitionLiveAudienceScore: { average: count ? total / count : null, total, count } });
   } catch (error) { next(error); }
 });
 
 coreRouter.get('/competitions/:competitionId/leaderboard', requireAuth, async (req, res, next) => {
   try {
-    const competition = await Competition.findUnique({ where: { id: req.params.competitionId } });
+    const competition = await Competition.findUnique({
+      where: { id: req.params.competitionId },
+      include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+    });
     if (!competition) throw new AppError('Competition not found', 404);
     mustEventManager(req, competition.eventId);
-    const entryIds = await RegistrationCompetition.findMany({ where: { competitionId: competition.id }, select: { id: true } })
-      .then((rows) => rows.map((r) => r.id));
-    const results = await Result.findMany({
-      where: { registrationCompetitionId: { in: entryIds }, status: { not: 'VOID' } },
-      orderBy: [{ rank: 'asc' }, { score: 'desc' }],
+    const { categoryId, grouped } = req.query;
+    const entries = await RegistrationCompetition.findMany({
+      where: {
+        competitionId: competition.id,
+        status: 'CONFIRMED',
+        eventRegistration: { status: 'CONFIRMED' },
+        ...(categoryId ? { categoryId: String(categoryId) } : {}),
+      },
+      select: { id: true, categoryId: true },
     });
+    const entryIds = entries.map((r) => r.id);
+    const results = entryIds.length
+      ? await Result.findMany({
+          where: { registrationCompetitionId: { in: entryIds }, status: { not: 'VOID' } },
+          include: {
+            registrationCompetition: {
+              include: {
+                category: true,
+                eventRegistration: {
+                  include: {
+                    participant: {
+                      include: { user: { select: { id: true, name: true, username: true, avatarUrl: true, weight: true } } },
+                    },
+                    eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true } } } },
+                  },
+                },
+              },
+            },
+          },
+          orderBy: [{ rank: 'asc' }, { score: 'desc' }],
+        })
+      : [];
+
+    if (String(grouped) === 'true') {
+      const groups = competition.categories.map((cat) => ({
+        category: cat,
+        results: results.filter((r) => r.registrationCompetition?.categoryId === cat.id),
+      }));
+      const uncategorizedResults = results.filter((r) => !r.registrationCompetition?.categoryId);
+      return res.json({ competitionId: competition.id, groups, uncategorizedResults });
+    }
+
     res.json(results);
   } catch (error) { next(error); }
 });
@@ -565,16 +756,28 @@ coreRouter.post('/events/:eventId/categories', requireAuth, async (req, res, nex
     mustEventManager(req, req.params.eventId);
     const competition = await Competition.findFirst({ where: { id: req.body.competitionId, eventId: req.params.eventId } });
     if (!competition) throw new AppError('Competition not found', 404);
-    res.status(201).json(await Category.create({ data: req.body }));
+    const data = pick(req.body, ['competitionId', 'name', 'code', 'minWeight', 'maxWeight', 'rules', 'sortOrder']);
+    const bounds = parseCategoryWeightBounds({ minWeight: data.minWeight, maxWeight: data.maxWeight });
+    if (bounds.minWeight !== undefined) data.minWeight = bounds.minWeight;
+    if (bounds.maxWeight !== undefined) data.maxWeight = bounds.maxWeight;
+    validateCategoryWeightOrder({ minWeight: data.minWeight, maxWeight: data.maxWeight });
+    await assertNoWeightOverlap(competition.id, { minWeight: data.minWeight, maxWeight: data.maxWeight });
+    res.status(201).json(await Category.create({ data }));
   } catch (error) { next(error); }
 });
 
 coreRouter.get('/events/:eventId/categories', requireAuth, async (req, res, next) => {
   try {
     mustEventManager(req, req.params.eventId);
-    const competitionIds = await Competition.findMany({ where: { eventId: req.params.eventId }, select: { id: true } })
-      .then((rows) => rows.map((r) => r.id));
-    res.json(await Category.findMany({ where: { competitionId: { in: competitionIds } } }));
+    const competitionId = req.query.competitionId ? String(req.query.competitionId) : null;
+    const competitionIds = await Competition.findMany({
+      where: { eventId: req.params.eventId, ...(competitionId ? { id: competitionId } : {}) },
+      select: { id: true },
+    }).then((rows) => rows.map((r) => r.id));
+    res.json(await Category.findMany({
+      where: { competitionId: { in: competitionIds } },
+      orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }],
+    }));
   } catch (error) { next(error); }
 });
 
@@ -583,9 +786,17 @@ coreRouter.patch('/categories/:categoryId', requireAuth, async (req, res, next) 
     const category = await Category.findUnique({ where: { id: req.params.categoryId }, include: { competition: true } });
     if (!category) throw new AppError('Category not found', 404);
     mustEventManager(req, category.competition.eventId);
+    const data = pick(req.body, ['name', 'code', 'minWeight', 'maxWeight', 'rules', 'sortOrder']);
+    const bounds = parseCategoryWeightBounds({ minWeight: data.minWeight, maxWeight: data.maxWeight });
+    if (bounds.minWeight !== undefined) data.minWeight = bounds.minWeight;
+    if (bounds.maxWeight !== undefined) data.maxWeight = bounds.maxWeight;
+    const effectiveMin = 'minWeight' in data ? data.minWeight : category.minWeight;
+    const effectiveMax = 'maxWeight' in data ? data.maxWeight : category.maxWeight;
+    validateCategoryWeightOrder({ minWeight: effectiveMin, maxWeight: effectiveMax });
+    await assertNoWeightOverlap(category.competitionId, { minWeight: effectiveMin, maxWeight: effectiveMax }, category.id);
     res.json(await Category.update({
       where: { id: category.id },
-      data: pick(req.body, ['name', 'code', 'rules', 'sortOrder']),
+      data,
     }));
   } catch (error) { next(error); }
 });

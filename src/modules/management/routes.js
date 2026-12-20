@@ -1,13 +1,383 @@
 import { Router } from 'express';
-import { AuditLog, Competition, Event, EventOrganization, Organization, OrganizationMember, Role, User, UserRole } from '../../models/index.js';
+import bcrypt from 'bcryptjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  AuditLog, Competition, Event, EventOrganization, Organization, OrganizationMember,
+  Participant, Role, Sponsor, User, UserRole, prisma,
+} from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
-import { normalizeDateFields, parseDateInput, validateCompetitionDates, validateEventDates } from '../../shared/dates.js';
+import { normalizeDateFields, parseDateInput, validateCompetitionDates, validateEventDates, validateLiveVoteRange } from '../../shared/dates.js';
 import { AppError } from '../../shared/errors.js';
-import { generateInviteCode } from '../../shared/users.js';
+import {
+  generateInviteCode, normalizeUsername, parseAge, parseAvatarUrl, parseBio, parseWeight,
+  publicUserFields,
+} from '../../shared/users.js';
 
 export const managementRouter = Router();
 const eventAdmin = (req, eventId) => hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId);
 const pick = (body, fields) => Object.fromEntries(Object.entries(body).filter(([key]) => fields.includes(key)));
+const sponsorFields = ['name', 'logoUrl', 'contact', 'url', 'contactPerson', 'instagramUrl', 'youtubeUrl', 'facebookUrl', 'sortOrder', 'isActive'];
+const userProfileFields = ['name', 'email', 'phone', 'username', 'age', 'weight', 'avatarUrl', 'bio', 'status'];
+const uploadDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../uploads');
+
+const ownerUserSelect = {
+  id: true,
+  name: true,
+  username: true,
+  email: true,
+  phone: true,
+  age: true,
+  weight: true,
+  avatarUrl: true,
+  bio: true,
+  facebookUrl: true,
+  instagramUrl: true,
+  whatsappNumber: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true,
+  roles: {
+    orderBy: { createdAt: 'asc' },
+    select: {
+      id: true,
+      scopeType: true,
+      scopeId: true,
+      createdAt: true,
+      role: { select: { code: true, name: true } },
+    },
+  },
+  participant: {
+    select: { id: true, displayName: true, createdAt: true, updatedAt: true },
+  },
+  organizationMembers: {
+    orderBy: { createdAt: 'asc' },
+    select: {
+      id: true,
+      organizationId: true,
+      status: true,
+      joinedAt: true,
+      organization: { select: { id: true, name: true, slug: true } },
+    },
+  },
+};
+
+const localUploadName = (value) => {
+  const raw = String(value ?? '');
+  return raw.startsWith('/uploads/') ? path.basename(raw) : null;
+};
+
+function ownerUserView(user) {
+  return {
+    ...publicUserFields(user),
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    roles: user.roles.map((assignment) => ({
+      id: assignment.id,
+      code: assignment.role.code,
+      name: assignment.role.name,
+      scopeType: assignment.scopeType,
+      scopeId: assignment.scopeId,
+      createdAt: assignment.createdAt,
+    })),
+    participant: user.participant,
+    organizationMemberships: user.organizationMembers,
+  };
+}
+
+function normalizeUserUpdate(body, existing) {
+  const data = pick(body, userProfileFields);
+  if (data.name !== undefined) {
+    data.name = String(data.name).trim();
+    if (!data.name) throw new AppError('Name cannot be empty', 422);
+  }
+  if (data.email !== undefined) data.email = data.email === null || String(data.email).trim() === '' ? null : String(data.email).trim().toLowerCase();
+  if (data.phone !== undefined) data.phone = data.phone === null || String(data.phone).trim() === '' ? null : String(data.phone).trim();
+  const nextEmail = Object.prototype.hasOwnProperty.call(data, 'email') ? data.email : existing.email;
+  const nextPhone = Object.prototype.hasOwnProperty.call(data, 'phone') ? data.phone : existing.phone;
+  if (nextEmail === null && nextPhone === null) {
+    throw new AppError('At least one contact (email or phone) is required', 422);
+  }
+  if (data.username !== undefined) data.username = normalizeUsername(data.username);
+  if (data.age !== undefined) data.age = parseAge(data.age);
+  if (data.weight !== undefined) data.weight = parseWeight(data.weight);
+  if (data.avatarUrl !== undefined) data.avatarUrl = parseAvatarUrl(data.avatarUrl);
+  if (data.bio !== undefined) data.bio = parseBio(data.bio);
+  if (data.status !== undefined && !['ACTIVE', 'SUSPENDED', 'PENDING'].includes(String(data.status).toUpperCase())) {
+    throw new AppError('Invalid user status', 422);
+  }
+  if (data.status !== undefined) data.status = String(data.status).toUpperCase();
+  if (!Object.keys(data).length) throw new AppError('At least one editable user field is required', 422);
+  return data;
+}
+
+function validateRoleScope(roleCode, scopeType, scopeId) {
+  const expected = { OWNER: 'GLOBAL', PARTICIPANT: 'GLOBAL', VISITOR: 'GLOBAL', EVENT_ADMIN: 'EVENT', ORG_ADMIN: 'ORGANIZATION' }[roleCode];
+  if (!expected || scopeType !== expected || (scopeType !== 'GLOBAL' && !scopeId)) throw new AppError('Role and scope do not match', 422);
+}
+
+managementRouter.get('/users', requireAuth, allowRoles('OWNER'), async (_req, res, next) => {
+  try {
+    const users = await User.findMany({
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: ownerUserSelect,
+    });
+    // Return every database row as-is. There is deliberately no grouping or
+    // deduplication so the Owner can inspect data-quality issues.
+    res.json({ total: users.length, users: users.map(ownerUserView) });
+  } catch (error) { next(error); }
+});
+
+managementRouter.post('/users', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const { name, password, email, phone, username, roleCode = 'VISITOR', scopeType = 'GLOBAL', scopeId = null } = req.body;
+    if (!name || !password || String(password).length < 8 || (!email && !phone)) throw new AppError('Name, contact, and an 8-character password are required', 422);
+    validateRoleScope(roleCode, scopeType, scopeId);
+    const role = await Role.findUnique({ where: { code: roleCode } });
+    if (!role) throw new AppError('Role not found', 404);
+    if (roleCode === 'EVENT_ADMIN' && !(await Event.findUnique({ where: { id: scopeId }, select: { id: true } }))) throw new AppError('Event not found', 404);
+    const passwordHash = await bcrypt.hash(String(password), 12);
+    const { user, assignment } = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({ data: { name: String(name).trim(), email: email ? String(email).toLowerCase().trim() : null, phone: phone ? String(phone).trim() : null, username: normalizeUsername(username), passwordHash, status: 'ACTIVE' } });
+      const assigned = await tx.userRole.create({ data: { userId: created.id, roleId: role.id, scopeType, scopeId } });
+      if (roleCode === 'PARTICIPANT') await tx.participant.create({ data: { userId: created.id, displayName: created.name } });
+      if (roleCode === 'ORG_ADMIN') await tx.organizationMember.create({ data: { organizationId: scopeId, userId: created.id, status: 'ACTIVE' } });
+      return { user: created, assignment: assigned };
+    });
+    res.status(201).json({ user: publicUserFields(user), assignment });
+  } catch (error) { next(error); }
+});
+
+managementRouter.patch('/users/:userId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const existing = await User.findUnique({ where: { id: req.params.userId } });
+    if (!existing) throw new AppError('User not found', 404);
+    const data = normalizeUserUpdate(req.body, existing);
+    const updated = await User.update({ where: { id: existing.id }, data, select: ownerUserSelect });
+    res.json(ownerUserView(updated));
+  } catch (error) { next(error); }
+});
+
+managementRouter.delete('/users/:userId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    if (req.params.userId === req.user.id) throw new AppError('The Owner account cannot be deleted from this endpoint', 422);
+    const target = await User.findUnique({
+      where: { id: req.params.userId },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        avatarUrl: true,
+        roles: { select: { role: { select: { code: true } } } },
+        participant: { select: { id: true } },
+      },
+    });
+    if (!target) throw new AppError('User not found', 404);
+
+    const roleCodes = new Set(target.roles.map(({ role }) => role.code));
+    if (![...roleCodes].some((code) => ['PARTICIPANT', 'VISITOR', 'ORG_ADMIN'].includes(code))) {
+      throw new AppError('Only participant, visitor, or gym-admin users can be deleted from this endpoint', 422);
+    }
+    if (roleCodes.has('OWNER') || roleCodes.has('EVENT_ADMIN')) {
+      throw new AppError('Owner and event-admin accounts cannot be deleted from this endpoint', 422);
+    }
+
+    const deletedFiles = await prisma.$transaction(async (tx) => {
+      const registrationCount = await tx.eventRegistration.count({ where: { registeredBy: target.id } });
+      if (roleCodes.has('ORG_ADMIN') && registrationCount > 0) {
+        throw new AppError('Gym admin cannot be deleted while participant/visitor registrations are attributed to them', 409, { registrationCount });
+      }
+
+      const [createdEventCount, createdTaskCount, configuredPricingCount] = await Promise.all([
+        tx.event.count({ where: { createdBy: target.id } }),
+        tx.task.count({ where: { createdBy: target.id } }),
+        tx.eventPricing.count({ where: { configuredBy: target.id } }),
+      ]);
+      if (createdEventCount || createdTaskCount || configuredPricingCount) {
+        throw new AppError('User owns required event, task, or pricing records and cannot be deleted', 409, {
+          createdEventCount,
+          createdTaskCount,
+          configuredPricingCount,
+        });
+      }
+
+      const [targetOrders, targetRegistrations, uploadedMedia] = await Promise.all([
+        tx.order.findMany({ where: { userId: target.id }, select: { id: true } }),
+        tx.eventRegistration.findMany({
+          where: {
+            OR: [
+              { registeredBy: target.id },
+              ...(target.participant ? [{ participantId: target.participant.id }] : []),
+            ],
+          },
+          select: { id: true },
+        }),
+        tx.media.findMany({ where: { uploadedBy: target.id }, select: { storageKey: true } }),
+      ]);
+      const targetOrderIds = targetOrders.map(({ id }) => id);
+      const targetRegistrationIds = targetRegistrations.map(({ id }) => id);
+
+      const targetEntries = targetRegistrationIds.length
+        ? await tx.registrationCompetition.findMany({
+          where: { eventRegistrationId: { in: targetRegistrationIds } },
+          select: { id: true },
+        })
+        : [];
+      const targetEntryIds = targetEntries.map(({ id }) => id);
+      const orderItemFilters = [{ orderId: { in: targetOrderIds } }];
+      if (target.participant) orderItemFilters.push({ participantId: target.participant.id });
+      if (targetEntryIds.length) orderItemFilters.push({ registrationCompetitionId: { in: targetEntryIds } });
+      const targetOrderItems = await tx.orderItem.findMany({
+        where: { OR: orderItemFilters },
+        select: { id: true },
+      });
+      const targetOrderItemIds = targetOrderItems.map(({ id }) => id);
+
+      const ticketFilters = [{ userId: target.id }];
+      if (targetRegistrationIds.length) ticketFilters.push({ eventRegistrationId: { in: targetRegistrationIds } });
+      if (targetOrderItemIds.length) ticketFilters.push({ orderItemId: { in: targetOrderItemIds } });
+      const tickets = await tx.ticket.findMany({
+        where: { OR: ticketFilters },
+        select: { id: true, userId: true },
+      });
+      const ticketIdsToDelete = tickets.filter((ticket) => ticket.userId === target.id).map(({ id }) => id);
+      const ticketIdsToDetach = tickets.filter((ticket) => ticket.userId !== target.id).map(({ id }) => id);
+
+      const refundFilters = [{ userId: target.id }, { initiatedBy: target.id }];
+      if (target.participant) refundFilters.push({ participantId: target.participant.id });
+      if (targetOrderItemIds.length) refundFilters.push({ orderItemId: { in: targetOrderItemIds } });
+      const targetRefunds = await tx.refund.findMany({ where: { OR: refundFilters }, select: { id: true } });
+      const targetRefundIds = targetRefunds.map(({ id }) => id);
+
+      const commissionFilters = targetOrderIds.length
+        ? [{ orderId: { in: targetOrderIds } }]
+        : [];
+      if (target.participant) commissionFilters.push({ participantId: target.participant.id });
+      const targetCommissions = commissionFilters.length
+        ? await tx.commission.findMany({ where: { OR: commissionFilters }, select: { id: true } })
+        : [];
+      const targetCommissionIds = targetCommissions.map(({ id }) => id);
+
+      const targetResults = targetEntryIds.length
+        ? await tx.result.findMany({ where: { registrationCompetitionId: { in: targetEntryIds } }, select: { id: true } })
+        : [];
+      const targetResultIds = targetResults.map(({ id }) => id);
+
+      const [mediaIds, targetMediaComments] = await Promise.all([
+        uploadedMedia.length
+          ? tx.media.findMany({ where: { uploadedBy: target.id }, select: { id: true } })
+          : [],
+        tx.mediaComment.findMany({ where: { authorUserId: target.id }, select: { id: true } }),
+      ]);
+      const uploadedMediaIds = mediaIds.map(({ id }) => id);
+      const targetMediaCommentIds = targetMediaComments.map(({ id }) => id);
+
+      // Remove or detach every optional reference before deleting the user.
+      await tx.result.updateMany({
+        where: { OR: [{ verifiedBy: target.id }, { updatedBy: target.id }] },
+        data: { verifiedBy: null, updatedBy: null },
+      });
+      await tx.registrationCompetition.updateMany({ where: { weighedInBy: target.id }, data: { weighedInBy: null } });
+      await tx.refund.updateMany({ where: { approvedBy: target.id }, data: { approvedBy: null } });
+      await tx.task.updateMany({ where: { assignedTo: target.id }, data: { assignedTo: null } });
+
+      if (targetRefundIds.length) await tx.refund.deleteMany({ where: { id: { in: targetRefundIds } } });
+      if (targetResultIds.length) {
+        await tx.resultDispute.deleteMany({ where: { resultId: { in: targetResultIds } } });
+        await tx.resultAttempt.deleteMany({ where: { resultId: { in: targetResultIds } } });
+        await tx.result.deleteMany({ where: { id: { in: targetResultIds } } });
+      }
+
+      if (ticketIdsToDelete.length) {
+        await tx.checkin.deleteMany({ where: { ticketId: { in: ticketIdsToDelete } } });
+        await tx.ticket.deleteMany({ where: { id: { in: ticketIdsToDelete } } });
+      }
+      if (ticketIdsToDetach.length) {
+        await tx.ticket.updateMany({
+          where: { id: { in: ticketIdsToDetach } },
+          data: { orderItemId: null, eventRegistrationId: null },
+        });
+      }
+      await tx.checkin.updateMany({ where: { checkedInBy: target.id }, data: { checkedInBy: null } });
+
+      if (target.participant) {
+        await tx.vote.deleteMany({ where: { participantId: target.participant.id } });
+        await tx.comment.deleteMany({ where: { participantId: target.participant.id } });
+      }
+      await tx.vote.deleteMany({ where: { voterUserId: target.id } });
+      await tx.comment.deleteMany({ where: { authorUserId: target.id } });
+      await tx.mediaLike.deleteMany({ where: { userId: target.id } });
+      if (targetMediaCommentIds.length) await tx.mediaComment.deleteMany({ where: { id: { in: targetMediaCommentIds } } });
+      if (uploadedMediaIds.length) {
+        await tx.mediaLike.deleteMany({ where: { mediaId: { in: uploadedMediaIds } } });
+        await tx.mediaComment.deleteMany({ where: { mediaId: { in: uploadedMediaIds } } });
+        await tx.media.deleteMany({ where: { id: { in: uploadedMediaIds } } });
+      }
+
+      if (targetCommissionIds.length) await tx.commission.deleteMany({ where: { id: { in: targetCommissionIds } } });
+      if (targetOrderItemIds.length) await tx.orderItem.deleteMany({ where: { id: { in: targetOrderItemIds } } });
+      if (targetOrderIds.length) {
+        await tx.payment.deleteMany({ where: { orderId: { in: targetOrderIds } } });
+        await tx.commission.deleteMany({ where: { orderId: { in: targetOrderIds } } });
+        await tx.orderItem.deleteMany({ where: { orderId: { in: targetOrderIds } } });
+        await tx.order.deleteMany({ where: { id: { in: targetOrderIds } } });
+      }
+
+      if (targetEntryIds.length) await tx.registrationCompetition.deleteMany({ where: { id: { in: targetEntryIds } } });
+      if (targetRegistrationIds.length) await tx.eventRegistration.deleteMany({ where: { id: { in: targetRegistrationIds } } });
+      if (target.participant) await tx.participant.delete({ where: { id: target.participant.id } });
+
+      await tx.auditLog.deleteMany({ where: { actorUserId: target.id } });
+      await tx.organizationMember.deleteMany({ where: { userId: target.id } });
+      await tx.userRole.deleteMany({ where: { userId: target.id } });
+      if (target.email) await tx.emailVerification.deleteMany({ where: { email: target.email.toLowerCase() } });
+      if (target.phone) await tx.whatsAppOtp.deleteMany({ where: { phone: target.phone } });
+      await tx.user.delete({ where: { id: target.id } });
+
+      return [localUploadName(target.avatarUrl), ...uploadedMedia.map(({ storageKey }) => storageKey ? path.basename(storageKey) : null)].filter(Boolean);
+    });
+
+    await Promise.all(deletedFiles.map((file) => fs.promises.unlink(path.join(uploadDir, path.basename(file))).catch(() => {})));
+    res.status(204).send();
+  } catch (error) { next(error); }
+});
+
+managementRouter.post('/users/:userId/roles', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const { roleCode, scopeType = 'GLOBAL', scopeId = null } = req.body;
+    validateRoleScope(roleCode, scopeType, scopeId);
+    const [user, role] = await Promise.all([User.findUnique({ where: { id: req.params.userId } }), Role.findUnique({ where: { code: roleCode } })]);
+    if (!user || !role) throw new AppError('User or role not found', 404);
+    const assignment = await UserRole.upsert({ where: { userId_roleId_scopeType_scopeId: { userId: user.id, roleId: role.id, scopeType, scopeId } }, create: { userId: user.id, roleId: role.id, scopeType, scopeId }, update: {} });
+    if (roleCode === 'ORG_ADMIN') await OrganizationMember.upsert({ where: { organizationId_userId: { organizationId: scopeId, userId: user.id } }, create: { organizationId: scopeId, userId: user.id, status: 'ACTIVE' }, update: { status: 'ACTIVE' } });
+    res.status(201).json(assignment);
+  } catch (error) { next(error); }
+});
+
+managementRouter.get('/sponsors', requireAuth, allowRoles('OWNER'), async (_req, res, next) => {
+  try { res.json(await Sponsor.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })); } catch (error) { next(error); }
+});
+
+managementRouter.post('/sponsors', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const data = pick(req.body, sponsorFields);
+    if (!data.name || !String(data.name).trim()) throw new AppError('Sponsor name is required', 422);
+    res.status(201).json(await Sponsor.create({ data: { ...data, name: String(data.name).trim() } }));
+  } catch (error) { next(error); }
+});
+
+managementRouter.patch('/sponsors/:sponsorId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const data = pick(req.body, sponsorFields);
+    if (data.name !== undefined && !String(data.name).trim()) throw new AppError('Sponsor name cannot be empty', 422);
+    res.json(await Sponsor.update({ where: { id: req.params.sponsorId }, data }));
+  } catch (error) { next(error); }
+});
+
+managementRouter.delete('/sponsors/:sponsorId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try { await Sponsor.delete({ where: { id: req.params.sponsorId } }); res.status(204).send(); } catch (error) { next(error); }
+});
 
 managementRouter.post('/organizations', requireAuth, async (req, res, next) => {
   try {
@@ -25,7 +395,7 @@ managementRouter.post('/organizations', requireAuth, async (req, res, next) => {
     if (!orgAdmin || orgAdmin.status !== 'ACTIVE') throw new AppError('Active organization admin user not found', 404);
     if (!orgAdminRole) throw new AppError('System roles have not been seeded', 503);
 
-    const orgData = pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'status']);
+    const orgData = pick(req.body, ['name', 'slug', 'type', 'contactEmail', 'contactPhone', 'facebookUrl', 'instagramUrl', 'whatsappNumber', 'googleMapsUrl', 'address', 'status']);
     orgData.inviteCode = generateInviteCode(orgData.slug);
     const organization = await Organization.create({ data: orgData });
     let eventOrganization, orgAdminAssignment, membership;
@@ -133,6 +503,7 @@ managementRouter.post('/events/:eventId/competitions', requireAuth, async (req, 
       'preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt',
       'liveVoteMin', 'liveVoteMax', 'status',
     ]);
+    validateLiveVoteRange(data.liveVoteMin ?? 0, data.liveVoteMax ?? 5);
     normalizeDateFields(data, ['preVoteOpenAt', 'preVoteCloseAt', 'liveVoteOpenAt', 'liveVoteCloseAt']);
     validateCompetitionDates(data);
     res.status(201).json(await Competition.create({ data: { ...data, eventId: req.params.eventId } }));
@@ -154,5 +525,71 @@ managementRouter.post('/events/:eventId/admins', requireAuth, allowRoles('OWNER'
     });
     await AuditLog.create({ data: { actorUserId: req.user.id, entityType: 'UserRole', entityId: assignment.id, action: 'EVENT_ADMIN_ASSIGNED', afterJson: assignment } });
     res.status(201).json(assignment);
+  } catch (error) { next(error); }
+});
+
+const EVENT_DUTIES = ['CHECK_IN', 'PHOTO_VERIFICATION', 'JUDGE', 'ORGANIZATION_REGISTRATION', 'PARTICIPANT_CREATION', 'VISITOR_CREATION', 'EVENT_OPERATIONS'];
+
+managementRouter.get('/events/:eventId/admins', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const assignments = await UserRole.findMany({ where: { scopeType: 'EVENT', scopeId: req.params.eventId, role: { code: 'EVENT_ADMIN' } }, include: { user: { select: { id: true, name: true, email: true, phone: true, status: true } } } });
+    const duties = await prisma.eventAdminDuty.findMany({ where: { eventId: req.params.eventId } });
+    res.json(assignments.map((a) => ({ user: a.user, assignmentId: a.id, duties: duties.filter((d) => d.userId === a.userId).map((d) => d.duty) })));
+  } catch (error) { next(error); }
+});
+
+managementRouter.put('/events/:eventId/admins/:userId/duties', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const { eventId, userId } = req.params;
+    if (!Array.isArray(req.body.duties) || req.body.duties.some((d) => !EVENT_DUTIES.includes(d))) throw new AppError('duties must be an array of supported duty codes', 422);
+    const duties = [...new Set(req.body.duties)];
+    const assignment = await UserRole.findFirst({ where: { userId, scopeType: 'EVENT', scopeId: eventId, role: { code: 'EVENT_ADMIN' }, user: { status: 'ACTIVE' } } });
+    if (!assignment) throw new AppError('Active event admin assignment not found', 404);
+    await prisma.$transaction(async (tx) => {
+      await tx.eventAdminDuty.deleteMany({ where: { eventId, userId } });
+      if (duties.length) await tx.eventAdminDuty.createMany({ data: duties.map((duty) => ({ eventId, userId, duty })) });
+      await tx.auditLog.create({ data: { actorUserId: req.user.id, entityType: 'UserRole', entityId: assignment.id, action: 'EVENT_ADMIN_DUTIES_UPDATED', afterJson: { eventId, userId, duties } } });
+    });
+    res.json({ eventId, userId, duties });
+  } catch (error) { next(error); }
+});
+
+managementRouter.delete('/events/:eventId/admins/:userId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const { eventId, userId } = req.params;
+    const assignment = await UserRole.findFirst({ where: { userId, scopeType: 'EVENT', scopeId: eventId, role: { code: 'EVENT_ADMIN' } } });
+    if (!assignment) throw new AppError('Event admin assignment not found', 404);
+    await prisma.$transaction(async (tx) => {
+      await tx.eventAdminDuty.deleteMany({ where: { eventId, userId } });
+      await tx.userRole.delete({ where: { id: assignment.id } });
+      await tx.auditLog.create({ data: { actorUserId: req.user.id, entityType: 'UserRole', entityId: assignment.id, action: 'EVENT_ADMIN_REVOKED', afterJson: { eventId, userId } } });
+    });
+    res.status(204).send();
+  } catch (error) { next(error); }
+});
+
+managementRouter.post('/events/:eventId/attendees', requireAuth, async (req, res, next) => {
+  try {
+    const { eventId } = req.params;
+    const { role, organizationId, name, email, phone, password, username } = req.body;
+    if (!['PARTICIPANT', 'VISITOR'].includes(role)) throw new AppError('role must be PARTICIPANT or VISITOR', 422);
+    if (!hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId)) throw new AppError('Insufficient permission', 403);
+    if (typeof name !== 'string' || !name.trim() || typeof password !== 'string' || password.length < 8 || (!email && !phone)) throw new AppError('Name, contact and an 8-character password are required', 422);
+    const [eventOrganization, roleDoc] = await Promise.all([
+      EventOrganization.findFirst({ where: { eventId, organizationId, status: 'APPROVED' }, select: { id: true } }),
+      Role.findUnique({ where: { code: role } }),
+    ]);
+    if (!eventOrganization) throw new AppError('Approved event organization not found', 404);
+    if (!roleDoc) throw new AppError('System roles have not been seeded', 503);
+    const passwordHash = await bcrypt.hash(password, 12);
+    const result = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({ data: { name: name.trim(), email: email ? String(email).trim().toLowerCase() : null, phone: phone ? String(phone).trim() : null, username: normalizeUsername(username), passwordHash } });
+      await tx.userRole.create({ data: { userId: user.id, roleId: roleDoc.id, scopeType: 'GLOBAL' } });
+      await tx.organizationMember.create({ data: { userId: user.id, organizationId, status: 'ACTIVE' } });
+      const participant = role === 'PARTICIPANT' ? await tx.participant.create({ data: { userId: user.id, displayName: user.name } }) : null;
+      await tx.auditLog.create({ data: { actorUserId: req.user.id, entityType: 'User', entityId: user.id, action: 'EVENT_ATTENDEE_CREATED', afterJson: { eventId, organizationId, role } } });
+      return { user: publicUserFields(user), participant };
+    });
+    res.status(201).json(result);
   } catch (error) { next(error); }
 });

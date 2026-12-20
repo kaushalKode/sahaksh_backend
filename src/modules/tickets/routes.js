@@ -41,8 +41,11 @@ const ticketSelectFields = {
         select: {
           id: true,
           status: true,
+          registeredWeight: true,
+          weighInWeight: true,
+          weighInStatus: true,
           competition: { select: { id: true, name: true, slug: true, type: true } },
-          category: { select: { id: true, name: true, code: true } },
+          category: { select: { id: true, name: true, code: true, minWeight: true, maxWeight: true } },
         },
       },
     },
@@ -63,6 +66,9 @@ function formatTicketResponse(ticket, includeQr = false) {
       name: entry.competition?.name,
       type: entry.competition?.type,
       status: entry.status,
+      registeredWeight: entry.registeredWeight ?? null,
+      weighInWeight: entry.weighInWeight ?? null,
+      weighInStatus: entry.weighInStatus ?? 'PENDING',
       category: entry.category ?? null,
     })),
   };

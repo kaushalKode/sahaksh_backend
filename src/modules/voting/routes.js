@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { Comment, Competition, EventRegistration, RegistrationCompetition, Vote } from '../../models/index.js';
+import { Comment, Competition, EventRegistration, RegistrationCompetition, Ticket, Vote } from '../../models/index.js';
 import { requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 
@@ -8,13 +8,17 @@ export const myFeedbackRouter = Router();
 
 async function castVote(req, res, next, type) {
   try {
-    if (!req.roles.some((a) => a.role.code === 'VISITOR'))
-      throw new AppError('Only visitors may vote', 403);
+    const [paidEntry, paidTicket] = await Promise.all([
+      RegistrationCompetition.findFirst({ where: { status: 'CONFIRMED', eventRegistration: { status: 'CONFIRMED', participant: { userId: req.user.id } }, orderItems: { some: { status: 'ACTIVE', order: { status: { in: ['PAID', 'PARTIALLY_REFUNDED'] } } } } }, select: { id: true } }),
+      Ticket.findFirst({ where: { userId: req.user.id, ticketType: 'VISITOR', status: { in: ['VALID', 'USED'] }, orderItem: { status: 'ACTIVE', order: { status: { in: ['PAID', 'PARTIALLY_REFUNDED'] } } } }, select: { id: true } }),
+    ]);
+    if (!paidEntry && !paidTicket) throw new AppError('A paid participant entry or visitor ticket is required to vote', 403);
 
     const competition = await Competition.findFirst({
       where: { id: req.params.competitionId, eventId: req.params.eventId },
     });
     if (!competition?.votingEnabled) throw new AppError('Voting is not enabled', 422);
+    if (competition.status === 'CANCELLED') throw new AppError('Competition is cancelled', 422);
 
     const now = new Date();
     const [open, close] =
@@ -23,26 +27,32 @@ async function castVote(req, res, next, type) {
         : [competition.liveVoteOpenAt, competition.liveVoteCloseAt];
     if (!open || !close || now < open || now > close) throw new AppError('Voting window is closed', 422);
 
-    const voteValue = type === 'PRE_EVENT_SUPPORT' ? 1 : Number(req.body.voteValue);
+    const participantId = req.body.participantId;
+    if (!participantId) throw new AppError('participantId is required', 422);
+
+    if (type === 'LIVE_SCORE' && (typeof req.body.voteValue !== 'number' || !Number.isFinite(req.body.voteValue))) {
+      throw new AppError('A numeric live score is required', 422);
+    }
+    const voteValue = type === 'PRE_EVENT_SUPPORT' ? 1 : req.body.voteValue;
+
+    const registrations = await EventRegistration.findMany({
+      where: { eventId: req.params.eventId, participantId, status: 'CONFIRMED' },
+      select: { id: true },
+    });
+    const registrationIds = registrations.map((r) => r.id);
+    if (!registrationIds.length) throw new AppError('Participant is not entered in this competition', 422);
+    const entryExists = await RegistrationCompetition.findFirst({
+      where: { eventRegistrationId: { in: registrationIds }, competitionId: competition.id, status: 'CONFIRMED', orderItems: { some: { status: 'ACTIVE', order: { status: { in: ['PAID', 'PARTIALLY_REFUNDED'] } } } } },
+    });
+    if (!entryExists) throw new AppError('Participant is not entered in this competition', 422);
 
     if (type === 'PRE_EVENT_SUPPORT') {
-      const registrations = await EventRegistration.findMany({
-        where: { eventId: req.params.eventId, participantId: req.body.participantId },
-        select: { id: true },
-      });
-      const registrationIds = registrations.map((r) => r.id);
-      if (!registrationIds.length) throw new AppError('Participant is not entered in this competition', 422);
-      const entryExists = await RegistrationCompetition.findFirst({
-        where: { eventRegistrationId: { in: registrationIds }, competitionId: competition.id },
-      });
-      if (!entryExists) throw new AppError('Participant is not entered in this competition', 422);
-
       // Enforce unique pre-event support: one vote per voter+competition+participant
       const existing = await Vote.findFirst({
         where: {
           voterUserId: req.user.id,
           competitionId: competition.id,
-          participantId: req.body.participantId,
+          participantId,
           voteType: 'PRE_EVENT_SUPPORT',
         },
       });
@@ -54,9 +64,9 @@ async function castVote(req, res, next, type) {
         throw new AppError(`Vote score must be ${competition.liveVoteMin}-${competition.liveVoteMax}`, 422);
       // Enforce unique live score: one vote per voter+competition
       const existing = await Vote.findFirst({
-        where: { voterUserId: req.user.id, competitionId: competition.id, voteType: 'LIVE_SCORE' },
+        where: { voterUserId: req.user.id, competitionId: competition.id, participantId:participantId, voteType: 'LIVE_SCORE' },
       });
-      if (existing) throw new AppError('You have already submitted a live score for this competition', 409);
+      if (existing) throw new AppError('You have already submitted a live score for this participant in this competition', 409);
     }
 
     const vote = await Vote.create({
@@ -64,13 +74,16 @@ async function castVote(req, res, next, type) {
         voterUserId: req.user.id,
         eventId: req.params.eventId,
         competitionId: competition.id,
-        participantId: type === 'PRE_EVENT_SUPPORT' ? req.body.participantId : null,
+        participantId,
         voteType: type,
         voteValue,
       },
     });
     res.status(201).json(vote);
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (error?.code === 'P2002') return next(new AppError('You have already voted for this participant in this competition', 409));
+    next(error);
+  }
 }
 
 votingRouter.post('/:competitionId/support', requireAuth, (req, res, next) =>

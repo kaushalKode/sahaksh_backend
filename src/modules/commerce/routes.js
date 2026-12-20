@@ -7,10 +7,13 @@ import {
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 import { resolveEventPrice } from '../../shared/pricing.js';
+import { env } from '../../config/env.js';
 import {
   assertMockGatewayEnabled, captureOrderPayment, getPaymentGateway,
   recordFailedPayment, refNo,
 } from './gateway.js';
+import { createRazorpayOrder, verifyRazorpaySignature } from './razorpay.js';
+import { notifyRefundProcessed } from '../../services/notifications.js';
 
 export const commerceRouter = Router();
 
@@ -267,6 +270,51 @@ commerceRouter.post('/payments/checkout', requireAuth, async (req, res, next) =>
   } catch (error) { next(error); }
 });
 
+commerceRouter.post('/payments/razorpay/create-order', requireAuth, async (req, res, next) => {
+  try {
+    if (env.paymentProvider !== 'RAZORPAY') throw new AppError('Razorpay payments are not enabled', 501);
+    const order = await Order.findUnique({ where: { id: req.body.orderId } });
+    if (!order) throw new AppError('Order not found', 404);
+    if (!canActOnOrder(req, order)) throw new AppError("Cannot pay another user's order", 403);
+    if (order.status !== 'PENDING') throw new AppError('Only pending orders can initiate checkout', 422);
+    if (order.currency !== 'INR') throw new AppError('Razorpay checkout currently supports INR orders only', 422);
+
+    const amount = Math.round(Number(order.total) * 100);
+    if (!Number.isInteger(amount) || amount < 100) throw new AppError('Order amount must be at least 100 paise', 422);
+    const razorpayOrder = await createRazorpayOrder({ amount, currency: order.currency, receipt: order.orderNo });
+    res.status(201).json({
+      order_id: razorpayOrder.id,
+      amount: razorpayOrder.amount,
+      currency: razorpayOrder.currency,
+      key_id: env.razorpayKeyId,
+    });
+  } catch (error) { next(error); }
+});
+
+commerceRouter.post('/payments/razorpay/verify-payment', requireAuth, async (req, res, next) => {
+  try {
+    if (env.paymentProvider !== 'RAZORPAY') throw new AppError('Razorpay payments are not enabled', 501);
+    const { razorpay_payment_id: paymentId, razorpay_order_id: providerOrderId, razorpay_signature: signature, orderId } = req.body;
+    if (!paymentId || !providerOrderId || !signature || !orderId)
+      throw new AppError('orderId, razorpay_payment_id, razorpay_order_id and razorpay_signature are required', 400);
+
+    const order = await Order.findUnique({ where: { id: orderId } });
+    if (!order) throw new AppError('Order not found', 404);
+    if (!canActOnOrder(req, order)) throw new AppError("Cannot pay another user's order", 403);
+    if (order.status !== 'PENDING') throw new AppError('Only pending orders can be verified', 422);
+
+    if (!verifyRazorpaySignature({ orderId: providerOrderId, paymentId, signature }))
+      throw new AppError('Invalid Razorpay payment signature', 400);
+
+    const result = await captureOrderPayment(order.id, {
+      provider: 'RAZORPAY',
+      providerPaymentId: paymentId,
+      rawWebhook: { providerOrderId, signatureVerified: true },
+    });
+    res.status(200).json({ verified: true, payment: result.payment, tickets: result.tickets });
+  } catch (error) { next(error); }
+});
+
 commerceRouter.post('/payments/mock/simulate', requireAuth, async (req, res, next) => {
   try {
     assertMockGatewayEnabled();
@@ -451,6 +499,7 @@ commerceRouter.post('/refunds/:refundId/process', requireAuth, async (req, res, 
     await AuditLog.create({
       data: { actorUserId: req.user.id, entityType: 'Refund', entityId: refund.id, action: 'REFUND_COMPLETED', beforeJson, afterJson: refund },
     });
+    void notifyRefundProcessed(refund.id).catch((error) => console.error('[notifications] refund failed:', error));
     res.json(refund);
   } catch (error) { next(error); }
 });

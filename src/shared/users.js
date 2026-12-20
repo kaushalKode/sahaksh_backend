@@ -102,6 +102,9 @@ export function publicUserFields(user) {
     weight: user.weight ?? null,
     avatarUrl: user.avatarUrl ?? null,
     bio: user.bio ?? null,
+    facebookUrl: user.facebookUrl ?? null,
+    instagramUrl: user.instagramUrl ?? null,
+    whatsappNumber: user.whatsappNumber ?? null,
     status: user.status,
   };
 }

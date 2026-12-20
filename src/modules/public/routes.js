@@ -10,13 +10,14 @@ import {
   EventOrganization,
   EventPricing,
   EventRegistration,
+  EmailVerification,
   Order,
   OrderItem,
   Organization,
   OrganizationMember,
   Participant,
   RegistrationCompetition,
-  Result,
+  Result, SiteSettings, Sponsor,
   Role,
   User,
   UserRole,
@@ -35,14 +36,35 @@ import {
   publicUserFields,
 } from '../../shared/users.js';
 import { refNo } from '../commerce/gateway.js';
+import { resolveCategoryForWeight } from '../../shared/categories.js';
+import { notifyOnboarding } from '../../services/notifications.js';
 
 export const publicRouter = Router();
 
+publicRouter.get('/site-settings', async (_req, res, next) => {
+  try {
+    const settings = await SiteSettings.findUnique({ where: { id: 'global' } });
+    res.json({
+      facebookUrl: settings?.facebookUrl ?? null,
+      instagramUrl: settings?.instagramUrl ?? null,
+      youtubeUrl: settings?.youtubeUrl ?? null,
+    });
+  } catch (error) { next(error); }
+});
+
+publicRouter.get('/sponsors', async (_req, res, next) => {
+  try { res.json(await Sponsor.findMany({ where: { isActive: true }, orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] })); } catch (error) { next(error); }
+});
+
 const PUBLIC_EVENT_STATUSES = ['PUBLISHED', 'LIVE', 'COMPLETED'];
+const publicResultWhere = () => ({ status: { not: 'VOID' }, updatedAt: { lte: new Date(Date.now() - 600000) }, disputes: { none: { status: 'OPEN' } } });
+const visibleResult = (result) => result && result.status !== 'VOID' && new Date(result.updatedAt).getTime() <= Date.now() - 600000 && !result.disputes?.some((d) => d.status === 'OPEN')
+  ? (({ disputes, ...safe }) => safe)(result) : null;
 
 function shapePublicEvent(event) {
   return {
     ...event,
+    shareUrl: `/events/${event.slug}`,
     venue:
       event.venueName || event.venueAddress || event.venueCity
         ? { name: event.venueName, address: event.venueAddress, city: event.venueCity }
@@ -81,6 +103,7 @@ publicRouter.get('/events', async (_req, res, next) => {
             preVoteCloseAt: true,
             liveVoteOpenAt: true,
             liveVoteCloseAt: true,
+            categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] },
           },
           orderBy: { name: 'asc' },
         },
@@ -107,7 +130,7 @@ publicRouter.get('/events/:slug', async (req, res, next) => {
           where: { status: 'APPROVED' },
           include: {
             organization: {
-              select: { id: true, name: true, slug: true, type: true, inviteCode: true },
+              select: { id: true, name: true, slug: true, type: true, inviteCode: true, logoUrl: true },
             },
           },
         },
@@ -138,49 +161,142 @@ publicRouter.get('/events/:slug/leaderboard', async (req, res, next) => {
   try {
     const event = await Event.findFirst({
       where: { slug: req.params.slug, status: { in: PUBLIC_EVENT_STATUSES } },
+      include: {
+        competitions: {
+          where: { status: { not: 'CANCELLED' } },
+          include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+          orderBy: { name: 'asc' },
+        },
+      },
     });
     if (!event) throw new AppError('Event not found', 404);
 
+    const { categoryId, competitionId } = req.query;
     const entries = await RegistrationCompetition.findMany({
+      where: {
+        eventRegistration: { eventId: event.id, status: 'CONFIRMED' },
+        status: 'CONFIRMED',
+        competition: { status: { not: 'CANCELLED' } },
+        ...(categoryId ? { categoryId: String(categoryId) } : {}),
+        ...(competitionId ? { competitionId: String(competitionId) } : {}),
+      },
       include: {
         eventRegistration: {
-          where: { eventId: event.id },
           include: {
+            eventOrganization: { include: { organization: { select: { id: true, name: true, slug: true, logoUrl: true } } } },
             participant: {
               select: {
                 id: true,
                 displayName: true,
                 weight: true,
-                user: { select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true } },
+                user: { select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, facebookUrl: true, instagramUrl: true, whatsappNumber: true } },
               },
             },
           },
         },
         competition: { select: { id: true, name: true, slug: true, type: true } },
-        category: { select: { id: true, name: true, code: true } },
+        category: { select: { id: true, name: true, code: true, minWeight: true, maxWeight: true } },
       },
     });
     const filteredEntries = entries.filter((e) => e.eventRegistration !== null);
     const entryIds = filteredEntries.map((e) => e.id);
 
-    const results = await Result.findMany({
-      where: { registrationCompetitionId: { in: entryIds }, status: { not: 'VOID' } },
-    });
+    const results = entryIds.length
+      ? await Result.findMany({
+          where: { registrationCompetitionId: { in: entryIds }, ...publicResultWhere() },
+          orderBy: [{ rank: 'asc' }, { score: 'desc' }],
+        })
+      : [];
 
-    const [supports, liveScores] = await Promise.all([
-      prisma.$queryRaw`
-        SELECT participantId AS _id, COUNT(*) AS count
-        FROM votes
-        WHERE eventId = ${event.id} AND voteType = 'PRE_EVENT_SUPPORT'
-        GROUP BY participantId`,
-      prisma.$queryRaw`
-        SELECT competitionId AS _id, AVG(voteValue) AS average, COUNT(*) AS count
+    const resultByEntryId = new Map(results.map((r) => [r.registrationCompetitionId, r]));
+    const [supportRows, liveRows] = await Promise.all([prisma.$queryRaw`
+      SELECT participantId AS _id, competitionId, COUNT(*) AS count
+      FROM votes WHERE eventId = ${event.id} AND voteType = 'PRE_EVENT_SUPPORT'
+      GROUP BY participantId, competitionId`, prisma.$queryRaw`
+      SELECT participantId, competitionId, SUM(voteValue) AS total, COUNT(*) AS count
+      FROM votes WHERE eventId = ${event.id} AND voteType = 'LIVE_SCORE'
+      GROUP BY participantId, competitionId`]);
+    const supportMap = new Map(supportRows.map((row) => [`${row._id}:${row.competitionId}`, Number(row.count)]));
+    const liveMap = new Map(liveRows.map((row) => [`${row.participantId}:${row.competitionId}`, { total: Number(row.total), count: Number(row.count) }]));
+    const participantBoard = new Map();
+    const gymBoard = new Map();
+    for (const entry of filteredEntries) {
+      const participant = entry.eventRegistration?.participant;
+      const organization = entry.eventRegistration?.eventOrganization?.organization;
+      const result = resultByEntryId.get(entry.id);
+      const score = Number(result?.score ?? 0);
+      const points = Number(result?.points ?? 0);
+      const supportVotes = supportMap.get(`${participant?.id}:${entry.competitionId}`) ?? 0;
+      const live = liveMap.get(`${participant?.id}:${entry.competitionId}`) ?? { total: 0, count: 0 };
+      if (participant?.id) {
+        const current = participantBoard.get(participant.id) ?? {
+          participantId: participant.id,
+          displayName: participant.displayName ?? participant.user?.name ?? 'Participant',
+          username: participant.user?.username ?? null,
+          avatarUrl: participant.user?.avatarUrl ?? null,
+          score: 0, points: 0, votes: 0, competitions: 0, liveScoreTotal: 0, liveVoteCount: 0,
+        };
+        current.score += score; current.points += points; current.votes += supportVotes; current.competitions += 1;
+        current.liveScoreTotal += live.total; current.liveVoteCount += live.count;
+        participantBoard.set(participant.id, current);
+      }
+      if (organization?.id) {
+        const current = gymBoard.get(organization.id) ?? {
+          organizationId: organization.id, name: organization.name, slug: organization.slug,
+          logoUrl: organization.logoUrl ?? null, score: 0, points: 0, votes: 0, participants: new Set(), liveScoreTotal: 0, liveVoteCount: 0,
+        };
+        current.score += score; current.points += points; current.votes += supportVotes;
+        current.liveScoreTotal += live.total; current.liveVoteCount += live.count;
+        if (participant?.id) current.participants.add(participant.id);
+        gymBoard.set(organization.id, current);
+      }
+    }
+    const participantLeaderboard = [...participantBoard.values()].sort((a, b) => b.points - a.points || b.votes - a.votes || b.score - a.score);
+    const gymLeaderboard = [...gymBoard.values()].map((row) => ({ ...row, participants: row.participants.size })).sort((a, b) => b.points - a.points || b.votes - a.votes || b.score - a.score);
+    const categoryLeaderboards = event.competitions
+      .filter((comp) => !competitionId || comp.id === String(competitionId))
+      .map((comp) => {
+        const compEntries = filteredEntries.filter((e) => e.competitionId === comp.id);
+        const groups = comp.categories
+          .filter((cat) => !categoryId || cat.id === String(categoryId))
+          .map((cat) => {
+            const catEntries = compEntries.filter((e) => e.categoryId === cat.id);
+            const catResults = catEntries
+              .map((e) => resultByEntryId.get(e.id))
+              .filter(Boolean)
+              .sort((a, b) => (a.rank ?? 9999) - (b.rank ?? 9999) || (b.score ?? 0) - (a.score ?? 0));
+            return { category: cat, entries: catEntries, results: catResults };
+          });
+        const uncategorizedEntries = compEntries.filter((e) => !e.categoryId);
+        return {
+          competition: { id: comp.id, name: comp.name, slug: comp.slug, type: comp.type },
+          categories: groups,
+          uncategorizedEntries,
+        };
+      });
+
+    const liveScores = await prisma.$queryRaw`
+        SELECT participantId, competitionId, AVG(voteValue) AS average, COUNT(*) AS count
         FROM votes
         WHERE eventId = ${event.id} AND voteType = 'LIVE_SCORE'
-        GROUP BY competitionId`,
-    ]);
+        GROUP BY participantId, competitionId`;
+    const allowedPairs = new Set(filteredEntries.map((entry) => `${entry.eventRegistration.participantId}:${entry.competitionId}`));
+    const normalizedSupports = supportRows.filter((row) => allowedPairs.has(`${row._id}:${row.competitionId}`)).map((row) => ({ ...row, count: Number(row.count) }));
+    const normalizedLiveScores = liveScores.map((row) => ({
+      ...row,
+      average: row.average === null || row.average === undefined ? row.average : Number(row.average),
+      count: Number(row.count),
+    })).filter((row) => allowedPairs.has(`${row.participantId}:${row.competitionId}`));
 
-    res.json({ results, entries: filteredEntries, preEventSupports: supports, liveAudienceScores: liveScores });
+    res.json({
+      results,
+      entries: filteredEntries,
+      categoryLeaderboards,
+      preEventSupports: normalizedSupports,
+      liveAudienceScores: normalizedLiveScores,
+      participantLeaderboard,
+      gymLeaderboard,
+    });
   } catch (error) { next(error); }
 });
 
@@ -193,25 +309,31 @@ publicRouter.get('/events/:slug/competitions/:competitionId', async (req, res, n
 
     const competition = await Competition.findFirst({
       where: { id: req.params.competitionId, eventId: event.id, status: { not: 'CANCELLED' } },
-      include: { categories: { orderBy: { sortOrder: 'asc' } } },
+      include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
     });
     if (!competition) throw new AppError('Competition not found', 404);
 
+    const filterCategoryId = req.query.categoryId ? String(req.query.categoryId) : null;
     const [entries, comments, supportRows, liveScoreRows] = await Promise.all([
       RegistrationCompetition.findMany({
-        where: { competitionId: competition.id, status: { in: ['CONFIRMED', 'PENDING'] } },
+        where: {
+          competitionId: competition.id,
+          status: 'CONFIRMED',
+          eventRegistration: { status: 'CONFIRMED' },
+          ...(filterCategoryId ? { categoryId: filterCategoryId } : {}),
+        },
         include: {
-          category: { select: { id: true, name: true, code: true } },
-          result: true,
+          category: { select: { id: true, name: true, code: true, minWeight: true, maxWeight: true } },
+          result: { include: { disputes: { where: { status: 'OPEN' }, select: { id: true, status: true } } } },
           eventRegistration: {
             include: {
               eventOrganization: {
-                include: { organization: { select: { id: true, name: true, slug: true } } },
+                include: { organization: { select: { id: true, name: true, slug: true, logoUrl: true } } },
               },
               participant: {
                 include: {
                   user: {
-                    select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, bio: true },
+                    select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, bio: true, facebookUrl: true, instagramUrl: true, whatsappNumber: true },
                   },
                 },
               },
@@ -222,7 +344,19 @@ publicRouter.get('/events/:slug/competitions/:competitionId', async (req, res, n
       Comment.findMany({
         where: { eventId: event.id, competitionId: competition.id },
         include: {
-          author: { select: { id: true, name: true, username: true, avatarUrl: true } },
+          author: {
+            select: {
+              id: true, name: true, username: true, avatarUrl: true,
+              organizationMembers: {
+                where: {
+                  status: 'ACTIVE',
+                  organization: { eventOrganizations: { some: { eventId: event.id, status: 'APPROVED' } } },
+                },
+                take: 1,
+                select: { organization: { select: { id: true, name: true, slug: true } } },
+              },
+            },
+          },
           participant: { select: { id: true, displayName: true } },
         },
         orderBy: { createdAt: 'desc' },
@@ -234,13 +368,14 @@ publicRouter.get('/events/:slug/competitions/:competitionId', async (req, res, n
         WHERE competitionId = ${competition.id} AND voteType = 'PRE_EVENT_SUPPORT'
         GROUP BY participantId`,
       prisma.$queryRaw`
-        SELECT competitionId AS _id, AVG(voteValue) AS average, COUNT(*) AS count
+        SELECT participantId AS _id, AVG(voteValue) AS average, SUM(voteValue) AS total, COUNT(*) AS count
         FROM votes
         WHERE competitionId = ${competition.id} AND voteType = 'LIVE_SCORE'
-        GROUP BY competitionId`,
+        GROUP BY participantId`,
     ]);
 
     const supportMap = new Map(supportRows.map((row) => [row._id, Number(row.count)]));
+    const liveMap = new Map(liveScoreRows.map((row) => [row._id, { average: Number(row.average), total: Number(row.total), count: Number(row.count) }]));
     const participants = entries.map((entry) => {
       const p = entry.eventRegistration?.participant;
       const u = p?.user;
@@ -252,26 +387,55 @@ publicRouter.get('/events/:slug/competitions/:competitionId', async (req, res, n
         username: u?.username ?? null,
         age: u?.age ?? null,
         weight: u?.weight ?? p?.weight ?? null,
+        registeredWeight: entry.registeredWeight ?? null,
+        weighInWeight: entry.weighInWeight ?? null,
+        weighInStatus: entry.weighInStatus ?? 'PENDING',
         avatarUrl: u?.avatarUrl ?? null,
-        bio: u?.bio ?? null,
+          bio: u?.bio ?? null,
+          facebookUrl: u?.facebookUrl ?? null,
+          instagramUrl: u?.instagramUrl ?? null,
+          whatsappNumber: u?.whatsappNumber ?? null,
         organization: entry.eventRegistration?.eventOrganization?.organization ?? null,
         category: entry.category ?? null,
         supportCount: supportMap.get(p?.id) ?? 0,
-        result: entry.result && entry.result.status !== 'VOID' ? entry.result : null,
+        liveAudienceScore: liveMap.get(p?.id) ?? { average: null, total: 0, count: 0 },
+        result: visibleResult(entry.result),
       };
     });
 
-    const liveRow = liveScoreRows[0];
+    const categoryGroups = (competition.categories ?? []).map((cat) => ({
+      category: cat,
+      participants: participants.filter((p) => p.category?.id === cat.id),
+    }));
+    const uncategorizedParticipants = participants.filter((p) => !p.category);
+
+    const liveCount = liveScoreRows.reduce((sum, row) => sum + Number(row.count), 0);
+    const liveTotal = liveScoreRows.reduce((sum, row) => sum + Number(row.total), 0);
     res.json({
       event: shapePublicEvent(event),
       competition,
       participants,
+      categoryGroups,
+      uncategorizedParticipants,
       liveAudienceScores: {
-        average: liveRow?.average !== null && liveRow?.average !== undefined ? Number(liveRow.average) : null,
-        count: liveRow ? Number(liveRow.count) : 0,
+        average: liveCount ? liveTotal / liveCount : null,
+        total: liveTotal,
+        count: liveCount,
       },
       comments,
     });
+  } catch (error) { next(error); }
+});
+
+publicRouter.get('/events/:slug/live-judge-scores', async (req, res, next) => {
+  try {
+    const event = await Event.findFirst({ where: { slug: req.params.slug, status: 'LIVE' }, select: { id: true, name: true, slug: true } });
+    if (!event) throw new AppError('Live event not found', 404);
+    const results = await Result.findMany({
+      where: { ...publicResultWhere(), registrationCompetition: { status: 'CONFIRMED', competition: { status: 'LIVE' }, eventRegistration: { eventId: event.id, status: 'CONFIRMED' } } },
+      include: { registrationCompetition: { include: { category: true, competition: { select: { id: true, name: true, slug: true } }, eventRegistration: { include: { participant: { select: { id: true, displayName: true, user: { select: { name: true } } } } } } } } },
+    });
+    res.json({ event, results });
   } catch (error) { next(error); }
 });
 
@@ -281,7 +445,7 @@ publicRouter.get('/participants/:participantId', async (req, res, next) => {
       where: { id: req.params.participantId },
       include: {
         user: {
-          select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, bio: true },
+          select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, bio: true, facebookUrl: true, instagramUrl: true, whatsappNumber: true },
         },
       },
     });
@@ -296,13 +460,13 @@ publicRouter.get('/participants/:participantId', async (req, res, next) => {
         include: {
           event: true,
           eventOrganization: {
-            include: { organization: { select: { id: true, name: true, slug: true } } },
+            include: { organization: { select: { id: true, name: true, slug: true, logoUrl: true } } },
           },
           competitions: {
             include: {
               competition: { select: { id: true, name: true, slug: true, type: true, status: true } },
-              category: { select: { id: true, name: true, code: true } },
-              result: true,
+              category: { select: { id: true, name: true, code: true, minWeight: true, maxWeight: true } },
+              result: { include: { disputes: { where: { status: 'OPEN' }, select: { id: true, status: true } } } },
             },
           },
         },
@@ -312,7 +476,16 @@ publicRouter.get('/participants/:participantId', async (req, res, next) => {
       Comment.findMany({
         where: { participantId: participant.id },
         include: {
-          author: { select: { id: true, name: true, username: true, avatarUrl: true } },
+          author: {
+            select: {
+              id: true, name: true, username: true, avatarUrl: true,
+              organizationMembers: {
+                where: { status: 'ACTIVE' },
+                take: 1,
+                select: { organization: { select: { id: true, name: true, slug: true } } },
+              },
+            },
+          },
           event: { select: { id: true, name: true, slug: true } },
           competition: { select: { id: true, name: true } },
         },
@@ -333,6 +506,9 @@ publicRouter.get('/participants/:participantId', async (req, res, next) => {
         weight: participant.user?.weight ?? participant.weight ?? null,
         avatarUrl: participant.user?.avatarUrl ?? null,
         bio: participant.user?.bio ?? null,
+        facebookUrl: participant.user?.facebookUrl ?? null,
+        instagramUrl: participant.user?.instagramUrl ?? null,
+        whatsappNumber: participant.user?.whatsappNumber ?? null,
       },
       stats: {
         totalEvents: registrations.length,
@@ -350,7 +526,10 @@ publicRouter.get('/participants/:participantId', async (req, res, next) => {
           status: c.status,
           competition: c.competition,
           category: c.category,
-          result: c.result && c.result.status !== 'VOID' ? c.result : null,
+          registeredWeight: c.registeredWeight ?? null,
+          weighInWeight: c.weighInWeight ?? null,
+          weighInStatus: c.weighInStatus ?? 'PENDING',
+          result: visibleResult(c.result),
         })),
       })),
       comments,
@@ -362,7 +541,8 @@ publicRouter.get('/organizations/:codeOrSlug', async (req, res, next) => {
   try {
     const organization = await findActiveOrganizationByCodeOrSlug(req.params.codeOrSlug);
     const now = new Date();
-    const associations = await EventOrganization.findMany({
+    const [associations, adminMembership] = await Promise.all([
+      EventOrganization.findMany({
       where: {
         organizationId: organization.id,
         status: 'APPROVED',
@@ -385,9 +565,27 @@ publicRouter.get('/organizations/:codeOrSlug', async (req, res, next) => {
               orderBy: { effectiveFrom: 'desc' },
             },
           },
+          },
         },
-      },
-    });
+      }),
+      OrganizationMember.findFirst({
+        where: {
+          organizationId: organization.id,
+          status: 'ACTIVE',
+          user: {
+            status: 'ACTIVE',
+            roles: {
+              some: {
+                scopeType: 'ORGANIZATION',
+                scopeId: organization.id,
+                role: { code: 'ORG_ADMIN' },
+              },
+            },
+          },
+        },
+        select: { user: { select: { name: true, email: true, phone: true } } },
+      }),
+    ]);
 
     res.json({
       organization: {
@@ -396,6 +594,15 @@ publicRouter.get('/organizations/:codeOrSlug', async (req, res, next) => {
         slug: organization.slug,
         type: organization.type,
         inviteCode: organization.inviteCode,
+        logoUrl: organization.logoUrl,
+        contactEmail: organization.contactEmail,
+        contactPhone: organization.contactPhone,
+        facebookUrl: organization.facebookUrl,
+        instagramUrl: organization.instagramUrl,
+        whatsappNumber: organization.whatsappNumber,
+        googleMapsUrl: organization.googleMapsUrl,
+        address: organization.address,
+        admin: adminMembership?.user ?? null,
       },
       events: associations.map((eo) => ({
         eventOrganizationId: eo.id,
@@ -423,6 +630,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       competitionIds,
       competitionEntries,
       quantity = 1,
+      emailVerificationId,
     } = req.body;
 
     if (!['PARTICIPANT', 'VISITOR'].includes(role)) {
@@ -432,6 +640,14 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       throw new AppError('Name, contact (email or phone), and an 8-character password are required', 422);
     }
     if (!eventId) throw new AppError('eventId is required', 422);
+
+    let verifiedEmail = null;
+    if (email) {
+      verifiedEmail = await EmailVerification.findUnique({ where: { id: String(emailVerificationId ?? '') } });
+      if (!verifiedEmail || verifiedEmail.email !== String(email).trim().toLowerCase() || !verifiedEmail.verifiedAt || verifiedEmail.consumedAt || verifiedEmail.expiresAt <= new Date()) {
+        throw new AppError('Email verification is required before registration and payment', 422);
+      }
+    }
 
     const cleanUsername = normalizeUsername(username);
     if (!cleanUsername) throw new AppError('Unique username is required', 422);
@@ -463,12 +679,18 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
 
     if (role === 'PARTICIPANT') {
       const now = new Date();
+      console.log(event);
+      console.log(now < event.registrationStart);
+      console.log(now > event.registrationEnd);
+      console.log(now <= event.startAt);
+      console.log(!event.registrationStart);
+      console.log(!event.registrationEnd);
       if (
         !event.registrationStart ||
         !event.registrationEnd ||
         now < event.registrationStart ||
         now > event.registrationEnd ||
-        now >= event.startAt
+        now <= event.startAt
       ) {
         throw new AppError('Participant registration is closed', 422);
       }
@@ -490,15 +712,17 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       if (competitions.length !== uniqueIds.size) {
         throw new AppError('One or more competitions are unavailable for this event', 422);
       }
+      const competitionById = new Map(competitions.map((c) => [c.id, c]));
+      normalizedEntries = [];
       for (const entry of rawEntries) {
-        if (entry.categoryId) {
-          const catExists = await Category.findFirst({
-            where: { id: entry.categoryId, competitionId: entry.competitionId },
-          });
-          if (!catExists) throw new AppError('Category does not belong to its competition', 422);
-        }
+        const resolvedCat = await resolveCategoryForWeight({
+          competitionId: entry.competitionId,
+          competitionName: competitionById.get(entry.competitionId)?.name,
+          requestedCategoryId: entry.categoryId ?? null,
+          weight: cleanWeight,
+        });
+        normalizedEntries.push({ ...entry, categoryId: resolvedCat?.id ?? null });
       }
-      normalizedEntries = rawEntries;
       for (let i = 0; i < normalizedEntries.length; i++) {
         const reqEntry = normalizedEntries[i];
         const chargeType = i === 0 ? 'EVENT_REGISTRATION' : 'COMPETITION_ENTRY';
@@ -519,6 +743,13 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
     }
 
     const txResult = await prisma.$transaction(async (tx) => {
+      if (verifiedEmail) {
+        const consumed = await tx.emailVerification.updateMany({
+          where: { id: verifiedEmail.id, email: String(email).trim().toLowerCase(), verifiedAt: { not: null }, consumedAt: null, expiresAt: { gt: new Date() } },
+          data: { consumedAt: new Date() },
+        });
+        if (consumed.count !== 1) throw new AppError('Email verification is required before registration and payment', 422);
+      }
       const user = await tx.user.create({
         data: {
           name: String(name).trim(),
@@ -563,6 +794,8 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
               categoryId: reqEntry.categoryId ?? null,
               entryFee: pricing.amount,
               currency: pricing.currency,
+              registeredWeight: cleanWeight,
+              weighInStatus: 'PENDING',
               status: 'PENDING',
             },
           });
@@ -673,6 +906,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       };
     });
 
+    void notifyOnboarding(txResult.user, role).catch((error) => console.error('[notifications] onboarding failed:', error));
     res.status(201).json({
       user: publicUserFields(txResult.user),
       token: signToken(txResult.user),

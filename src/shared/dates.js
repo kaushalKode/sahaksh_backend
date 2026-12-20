@@ -71,3 +71,9 @@ export function validateCompetitionDates({ preVoteOpenAt, preVoteCloseAt, liveVo
     throw new AppError('liveVoteCloseAt must be after liveVoteOpenAt', 422);
   }
 }
+
+export function validateLiveVoteRange(min, max) {
+  if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0 || max > 5 || min > max) {
+    throw new AppError('Live vote range must use whole numbers from 0 to 5 with minimum no greater than maximum', 422);
+  }
+}

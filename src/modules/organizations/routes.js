@@ -17,10 +17,105 @@ import {
   parseWeight,
   publicUserFields,
 } from '../../shared/users.js';
+import { resolveCategoryForWeight } from '../../shared/categories.js';
+import { notifyOnboarding } from '../../services/notifications.js';
 
 export const organizationUsersRouter = Router({ mergeParams: true });
 const canManageOrganization = (req, organizationId) =>
   hasRole(req, 'OWNER') || hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', organizationId);
+
+const canViewDirectorySummary = (req) => hasRole(req, 'OWNER') || hasRole(req, 'EVENT_ADMIN');
+
+async function buildDirectorySummary(req) {
+  const isOwner = hasRole(req, 'OWNER');
+  let organizationWhere = {};
+
+  // Event admins may only see organizations participating in one of their events.
+  if (!isOwner) {
+    const eventIds = req.roles
+      .filter(({ role, scopeType, scopeId }) => role?.code === 'EVENT_ADMIN' && scopeType === 'EVENT' && scopeId)
+      .map(({ scopeId }) => scopeId);
+    if (!eventIds.length) return [];
+    const eventOrganizations = await EventOrganization.findMany({
+      where: { eventId: { in: eventIds } },
+      select: { organizationId: true },
+    });
+    const organizationIds = [...new Set(eventOrganizations.map(({ organizationId }) => organizationId))];
+    if (!organizationIds.length) return [];
+    organizationWhere = { id: { in: organizationIds } };
+  }
+
+  const organizations = await Organization.findMany({ where: organizationWhere, orderBy: { name: 'asc' } });
+  if (!organizations.length) return [];
+  const organizationIds = organizations.map(({ id }) => id);
+
+  const [members, ownerAssignments] = await Promise.all([
+    OrganizationMember.findMany({
+      where: {
+        organizationId: { in: organizationIds },
+        status: 'ACTIVE',
+        user: { status: 'ACTIVE' },
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            username: true,
+            email: true,
+            phone: true,
+            roles: { include: { role: true } },
+          },
+        },
+      },
+    }),
+    UserRole.findMany({
+      where: {
+        scopeType: 'ORGANIZATION',
+        scopeId: { in: organizationIds },
+        role: { code: 'ORG_ADMIN' },
+        user: { status: 'ACTIVE' },
+      },
+      include: {
+        user: { select: { id: true, name: true, username: true, email: true, phone: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+  ]);
+
+  const counts = new Map(organizationIds.map((id) => [id, { participants: new Set(), visitors: new Set() }]));
+  for (const member of members) {
+    const bucket = counts.get(member.organizationId);
+    if (!bucket || !member.user) continue;
+    const roleCodes = new Set(member.user.roles?.map(({ role }) => role?.code) ?? []);
+    if (roleCodes.has('PARTICIPANT')) bucket.participants.add(member.user.id);
+    if (roleCodes.has('VISITOR')) bucket.visitors.add(member.user.id);
+  }
+
+  const owners = new Map();
+  for (const assignment of ownerAssignments) {
+    if (!owners.has(assignment.scopeId) && assignment.user) owners.set(assignment.scopeId, assignment.user);
+  }
+
+  return organizations.map((organization) => {
+    const count = counts.get(organization.id);
+    const owner = owners.get(organization.id);
+    return {
+      organizationId: organization.id,
+      name: organization.name,
+      owner: owner ? {
+        id: owner.id,
+        name: owner.name,
+        username: owner.username ?? null,
+        email: owner.email ?? null,
+        phone: owner.phone ?? null,
+      } : null,
+      participantCount: count?.participants.size ?? 0,
+      visitorCount: count?.visitors.size ?? 0,
+      status: organization.status,
+    };
+  });
+}
 
 const csvCell = (value) => {
   const str = value === undefined || value === null ? '' : String(value);
@@ -53,7 +148,7 @@ async function buildOrganizationRoster(organizationId) {
         competitions: {
           include: {
             competition: { select: { id: true, name: true, type: true } },
-            category: { select: { id: true, name: true, code: true } },
+            category: { select: { id: true, name: true, code: true, minWeight: true, maxWeight: true } },
             orderItems: {
               include: { order: { select: { id: true, orderNo: true, status: true, total: true, currency: true } } },
             },
@@ -116,7 +211,12 @@ async function buildOrganizationRoster(organizationId) {
         competitionId: c.competitionId,
         name: c.competition?.name ?? '',
         type: c.competition?.type ?? '',
+        categoryId: c.categoryId ?? null,
         category: c.category?.name ?? null,
+        categoryDetails: c.category ?? null,
+        registeredWeight: c.registeredWeight ?? null,
+        weighInWeight: c.weighInWeight ?? null,
+        weighInStatus: c.weighInStatus ?? 'PENDING',
         status: c.status,
         entryFee: c.entryFee,
         currency: c.currency,
@@ -165,7 +265,7 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
     if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
     const organization = await Organization.findUnique({ where: { id: organizationId } });
     if (!organization || organization.status !== 'ACTIVE') throw new AppError('Active organization not found', 404);
-    const { name, email, phone, username, password, age, weight, avatarUrl, bio, role } = req.body;
+    const { name, email, phone, username, password, age, weight, avatarUrl, bio, facebookUrl, instagramUrl, whatsappNumber, role } = req.body;
     if (!name || !password || password.length < 8 || (!email && !phone))
       throw new AppError('Name, contact, and an 8-character password are required', 422);
     if (!['PARTICIPANT', 'VISITOR'].includes(role))
@@ -188,7 +288,10 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
         age: cleanAge,
         weight: cleanWeight,
         avatarUrl: cleanAvatar,
-        bio: cleanBio,
+      bio: cleanBio,
+      facebookUrl: facebookUrl ? String(facebookUrl).trim() : null,
+      instagramUrl: instagramUrl ? String(instagramUrl).trim() : null,
+      whatsappNumber: whatsappNumber ? String(whatsappNumber).trim() : null,
         passwordHash: await bcrypt.hash(password, 12),
         status: 'ACTIVE',
       },
@@ -209,6 +312,7 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
         afterJson: { userId: user.id, organizationId, role, participantId: participant?.id ?? null },
       },
     });
+    void notifyOnboarding(user, role).catch((error) => console.error('[notifications] onboarding failed:', error));
     res.status(201).json({ user: publicUserFields(user), membership, participant });
   } catch (error) { next(error); }
 });
@@ -216,7 +320,7 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
 organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth, async (req, res, next) => {
   try {
     const { organizationId } = req.params;
-    const { eventId, participantId, competitionEntries } = req.body;
+    const { eventId, participantId, competitionEntries, weight } = req.body;
     if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
     if (!eventId || !participantId || !Array.isArray(competitionEntries) || !competitionEntries.length)
       throw new AppError('eventId, participantId, and at least one competition entry are required', 422);
@@ -225,7 +329,7 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
 
     const [event, participant, eventOrganization] = await Promise.all([
       Event.findUnique({ where: { id: eventId } }),
-      Participant.findUnique({ where: { id: participantId } }),
+      Participant.findUnique({ where: { id: participantId }, include: { user: { select: { id: true, weight: true } } } }),
       EventOrganization.findFirst({ where: { eventId, organizationId, status: 'APPROVED' } }),
     ]);
     if (!event) throw new AppError('Event not found', 404);
@@ -235,7 +339,12 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
     const memberExists = await OrganizationMember.findFirst({ where: { organizationId, userId: participant.userId, status: 'ACTIVE' } });
     if (!memberExists) throw new AppError('Participant does not belong to this organization', 403);
 
+    const explicitWeight = weight !== undefined ? parseWeight(weight, { required: true }) : undefined;
+    const effectiveWeight = explicitWeight ?? participant.weight ?? participant.user?.weight ?? null;
+
     const now = new Date();
+    
+    
     if (!event.registrationStart || !event.registrationEnd || now < event.registrationStart || now > event.registrationEnd || now >= event.startAt)
       throw new AppError('Participant registration is closed', 422, { registrationStart: event.registrationStart, registrationEnd: event.registrationEnd, eventStart: event.startAt });
 
@@ -249,17 +358,27 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
     if (competitions.length !== competitionIds.length)
       throw new AppError('One or more competitions are unavailable for this event', 422);
     const competitionById = new Map(competitions.map((c) => [c.id, c]));
+
+    const resolvedCategories = [];
     for (const entry of competitionEntries) {
-      if (entry.categoryId) {
-        const catExists = await Category.findFirst({ where: { id: entry.categoryId, competitionId: entry.competitionId } });
-        if (!catExists) throw new AppError('Category does not belong to its competition', 422);
-      }
+      const cat = await resolveCategoryForWeight({
+        competitionId: entry.competitionId,
+        competitionName: competitionById.get(entry.competitionId)?.name,
+        requestedCategoryId: entry.categoryId ?? null,
+        weight: effectiveWeight,
+      });
+      resolvedCategories.push(cat);
     }
 
     // Use a Prisma transaction (MySQL InnoDB supports it natively)
     const result = await prisma.$transaction(async (tx) => {
       const existingReg = await tx.eventRegistration.findFirst({ where: { eventId, participantId } });
       if (existingReg) throw new AppError('Participant is already registered for this event', 409);
+
+      if (explicitWeight !== undefined) {
+        await tx.participant.update({ where: { id: participant.id }, data: { weight: explicitWeight } });
+        await tx.user.update({ where: { id: participant.userId }, data: { weight: explicitWeight } });
+      }
 
       const registration = await tx.eventRegistration.create({
         data: {
@@ -274,15 +393,19 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
       const entries = [];
       for (let i = 0; i < competitionEntries.length; i++) {
         const requested = competitionEntries[i];
+        const resolvedCat = resolvedCategories[i];
+        const categoryId = resolvedCat?.id ?? null;
         const chargeType = i === 0 ? 'EVENT_REGISTRATION' : 'COMPETITION_ENTRY';
-        const pricing = await resolveEventPrice({ eventId, competitionId: requested.competitionId, categoryId: requested.categoryId ?? null, chargeType });
+        const pricing = await resolveEventPrice({ eventId, competitionId: requested.competitionId, categoryId, chargeType });
         const entry = await tx.registrationCompetition.create({
           data: {
             eventRegistrationId: registration.id,
             competitionId: requested.competitionId,
-            categoryId: requested.categoryId ?? null,
+            categoryId,
             entryFee: pricing.amount,
             currency: pricing.currency,
+            registeredWeight: effectiveWeight,
+            weighInStatus: 'PENDING',
             status: 'PENDING',
           },
         });
@@ -310,7 +433,11 @@ organizationUsersRouter.get('/:organizationId/events/:eventId/competitions', req
     if (!canManageOrganization(req, organizationId)) throw new AppError('Insufficient permission', 403);
     const eoExists = await EventOrganization.findFirst({ where: { eventId, organizationId, status: 'APPROVED' } });
     if (!eoExists) throw new AppError('Organization is not approved for this event', 422);
-    res.json(await Competition.findMany({ where: { eventId, status: { not: 'CANCELLED' } }, orderBy: { name: 'asc' } }));
+    res.json(await Competition.findMany({
+      where: { eventId, status: { not: 'CANCELLED' } },
+      include: { categories: { orderBy: [{ sortOrder: 'asc' }, { minWeight: 'asc' }] } },
+      orderBy: { name: 'asc' },
+    }));
   } catch (error) { next(error); }
 });
 
@@ -364,6 +491,13 @@ organizationUsersRouter.get('/:organizationId/roster', requireAuth, async (req, 
     if (!org) throw new AppError('Organization not found', 404);
     const roster = await buildOrganizationRoster(organizationId);
     res.json({ organization: { id: org.id, name: org.name, slug: org.slug }, ...roster });
+  } catch (error) { next(error); }
+});
+
+organizationUsersRouter.get('/directory-summary', requireAuth, async (req, res, next) => {
+  try {
+    if (!canViewDirectorySummary(req)) throw new AppError('Insufficient permission', 403);
+    res.json(await buildDirectorySummary(req));
   } catch (error) { next(error); }
 });
 

@@ -9,6 +9,11 @@ export { prisma } from '../config/database.js';
 import { prisma } from '../config/database.js';
 
 export const User                    = prisma.user;
+export const SiteSettings            = prisma.siteSettings;
+export const WhatsAppOtp             = prisma.whatsAppOtp;
+export const EmailVerification       = prisma.emailVerification;
+export const Sponsor                 = prisma.sponsor;
+export const Task                    = prisma.task;
 export const Role                    = prisma.role;
 export const UserRole                = prisma.userRole;
 export const Organization            = prisma.organization;
@@ -33,12 +38,14 @@ export const Vote                    = prisma.vote;
 export const Comment                 = prisma.comment;
 export const Commission              = prisma.commission;
 export const Media                   = prisma.media;
+export const MediaLike               = prisma.mediaLike;
+export const MediaComment            = prisma.mediaComment;
 export const AuditLog                = prisma.auditLog;
 
 export const ALL_MODELS = {
-  User, Role, UserRole, Organization, OrganizationMember,
-  Event, EventOrganization, Participant, EventRegistration,
+  User, SiteSettings, WhatsAppOtp, Sponsor, Task, Role, UserRole, Organization, OrganizationMember,
+  Event, EventOrganization, Participant, EventRegistration, EmailVerification,
   Competition, Category, RegistrationCompetition, EventPricing,
   Order, OrderItem, Payment, Refund, Ticket, Checkin,
-  Result, ResultAttempt, Vote, Comment, Commission, Media, AuditLog,
+  Result, ResultAttempt, Vote, Comment, Commission, Media, MediaLike, MediaComment, AuditLog,
 };

@@ -1,0 +1,11 @@
+ALTER TABLE `users`
+  ADD COLUMN `facebookUrl` VARCHAR(2048) NULL,
+  ADD COLUMN `instagramUrl` VARCHAR(2048) NULL,
+  ADD COLUMN `whatsappNumber` VARCHAR(30) NULL;
+
+ALTER TABLE `organizations`
+  ADD COLUMN `facebookUrl` VARCHAR(2048) NULL,
+  ADD COLUMN `instagramUrl` VARCHAR(2048) NULL,
+  ADD COLUMN `whatsappNumber` VARCHAR(30) NULL,
+  ADD COLUMN `googleMapsUrl` VARCHAR(2048) NULL,
+  ADD COLUMN `address` VARCHAR(500) NULL;

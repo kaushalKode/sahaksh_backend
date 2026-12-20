@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { prisma } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors.js';
+import { notifyPaymentCaptured } from '../../services/notifications.js';
 
 export const refNo = (prefix) => `${prefix}-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 const generateQrToken = () => crypto.randomBytes(32).toString('base64url');
@@ -181,7 +182,7 @@ async function issueTicketsAndVisitorCommission(tx, order, ticketItems) {
 }
 
 export async function captureOrderPayment(orderId, { provider, providerPaymentId, rawWebhook = null }) {
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({ where: { id: orderId } });
     if (!order) throw new AppError('Order not found', 404);
     if (order.status !== 'PENDING') throw new AppError('Only pending orders can be recorded as paid', 422);
@@ -223,8 +224,10 @@ export async function captureOrderPayment(orderId, { provider, providerPaymentId
     const tickets = [...participantTickets, ...visitorTickets];
     await tx.order.update({ where: { id: order.id }, data: { status: 'PAID' } });
 
-    return { payment, tickets };
+    return { orderId: order.id, payment, tickets };
   });
+  void notifyPaymentCaptured(result.orderId).catch((error) => console.error('[notifications] payment failed:', error));
+  return result;
 }
 
 export async function recordFailedPayment(orderId, { provider, providerPaymentId, rawWebhook = null }) {
