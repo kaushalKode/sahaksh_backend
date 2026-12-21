@@ -11,47 +11,48 @@ datasource db {
 }
 
 model User {
-  id            String   @id @default(uuid()) @db.VarChar(36)
-  username      String?  @unique @db.VarChar(60)
-  email         String?  @unique @db.VarChar(255)
-  phone         String?  @unique @db.VarChar(30)
-  passwordHash  String   @db.VarChar(255)
-  name          String   @db.VarChar(120)
-  age           Int?
-  weight        Float?
-  avatarUrl     String?  @db.VarChar(2048)
-  bio           String?  @db.VarChar(1000)
-  facebookUrl   String?  @db.VarChar(2048)
-  instagramUrl  String?  @db.VarChar(2048)
-  whatsappNumber String? @db.VarChar(30)
-  tokenVersion  Int      @default(0)
-  status        UserStatus @default(ACTIVE)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id             String     @id @default(uuid()) @db.VarChar(36)
+  username       String?    @unique @db.VarChar(60)
+  email          String?    @unique @db.VarChar(255)
+  phone          String?    @unique @db.VarChar(30)
+  passwordHash   String     @db.VarChar(255)
+  name           String     @db.VarChar(120)
+  age            Int?
+  weight         Float?
+  avatarUrl      String?    @db.VarChar(2048)
+  bio            String?    @db.VarChar(1000)
+  facebookUrl    String?    @db.VarChar(2048)
+  instagramUrl   String?    @db.VarChar(2048)
+  whatsappNumber String?    @db.VarChar(30)
+  tokenVersion   Int        @default(0)
+  status         UserStatus @default(ACTIVE)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
 
   roles               UserRole[]
   participant         Participant?
+  registrationIntents RegistrationIntent[]
   organizationMembers OrganizationMember[]
-  createdEvents       Event[]              @relation("EventCreatedBy")
+  createdEvents       Event[]                   @relation("EventCreatedBy")
   orders              Order[]
   tickets             Ticket[]
   votes               Vote[]
   comments            Comment[]
-  initiatedRefunds    Refund[]             @relation("RefundInitiatedBy")
-  approvedRefunds     Refund[]             @relation("RefundApprovedBy")
-  refunds             Refund[]             @relation("RefundUserId")
+  initiatedRefunds    Refund[]                  @relation("RefundInitiatedBy")
+  approvedRefunds     Refund[]                  @relation("RefundApprovedBy")
+  refunds             Refund[]                  @relation("RefundUserId")
   auditLogs           AuditLog[]
-  registeredEvents    EventRegistration[]  @relation("RegisteredBy")
+  registeredEvents    EventRegistration[]       @relation("RegisteredBy")
   uploadedMedia       Media[]
   mediaLikes          MediaLike[]
   mediaComments       MediaComment[]
-  verifiedResults     Result[]             @relation("VerifiedBy")
-  updatedResults      Result[]             @relation("UpdatedBy")
-  checkins            Checkin[]            @relation("CheckedInBy")
+  verifiedResults     Result[]                  @relation("VerifiedBy")
+  updatedResults      Result[]                  @relation("UpdatedBy")
+  checkins            Checkin[]                 @relation("CheckedInBy")
   weighedInEntries    RegistrationCompetition[] @relation("WeighedInBy")
   configuredPricings  EventPricing[]
-  createdTasks        Task[]              @relation("TaskCreatedBy")
-  assignedTasks       Task[]              @relation("TaskAssignedTo")
+  createdTasks        Task[]                    @relation("TaskCreatedBy")
+  assignedTasks       Task[]                    @relation("TaskAssignedTo")
   eventDuties         EventAdminDuty[]
 
   @@map("users")
@@ -152,9 +153,9 @@ enum UserStatus {
 }
 
 model Role {
-  id    String   @id @default(uuid()) @db.VarChar(36)
-  code  RoleCode @unique
-  name  String   @db.VarChar(100)
+  id        String   @id @default(uuid()) @db.VarChar(36)
+  code      RoleCode @unique
+  name      String   @db.VarChar(100)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -195,26 +196,27 @@ enum ScopeType {
 }
 
 model Organization {
-  id           String             @id @default(uuid()) @db.VarChar(36)
-  name         String             @db.VarChar(160)
-  slug         String             @unique @db.VarChar(160)
-  inviteCode   String?            @unique @db.VarChar(64)
-  type         OrganizationType   @default(GYM)
-  logoUrl      String?            @db.VarChar(2048)
-  contactEmail String?            @db.VarChar(255)
-  contactPhone String?            @db.VarChar(30)
-  facebookUrl  String?            @db.VarChar(2048)
-  instagramUrl String?            @db.VarChar(2048)
+  id             String           @id @default(uuid()) @db.VarChar(36)
+  name           String           @db.VarChar(160)
+  slug           String           @unique @db.VarChar(160)
+  inviteCode     String?          @unique @db.VarChar(64)
+  type           OrganizationType @default(GYM)
+  logoUrl        String?          @db.VarChar(2048)
+  contactEmail   String?          @db.VarChar(255)
+  contactPhone   String?          @db.VarChar(30)
+  facebookUrl    String?          @db.VarChar(2048)
+  instagramUrl   String?          @db.VarChar(2048)
   whatsappNumber String?          @db.VarChar(30)
-  googleMapsUrl String?           @db.VarChar(2048)
-  address      String?            @db.VarChar(500)
-  status       OrgStatus          @default(ACTIVE)
-  createdAt    DateTime           @default(now())
-  updatedAt    DateTime           @updatedAt
+  googleMapsUrl  String?          @db.VarChar(2048)
+  address        String?          @db.VarChar(500)
+  status         OrgStatus        @default(ACTIVE)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
 
-  members           OrganizationMember[]
-  eventOrganizations EventOrganization[]
-  media              Media[]
+  members             OrganizationMember[]
+  eventOrganizations  EventOrganization[]
+  registrationIntents RegistrationIntent[]
+  media               Media[]
 
   @@map("organizations")
 }
@@ -234,13 +236,13 @@ enum OrgStatus {
 }
 
 model OrganizationMember {
-  id             String          @id @default(uuid()) @db.VarChar(36)
-  organizationId String          @db.VarChar(36)
-  userId         String          @db.VarChar(36)
-  status         MemberStatus    @default(ACTIVE)
-  joinedAt       DateTime        @default(now())
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id             String       @id @default(uuid()) @db.VarChar(36)
+  organizationId String       @db.VarChar(36)
+  userId         String       @db.VarChar(36)
+  status         MemberStatus @default(ACTIVE)
+  joinedAt       DateTime     @default(now())
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id])
   user         User         @relation(fields: [userId], references: [id])
@@ -272,21 +274,22 @@ model Event {
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
-  creator            User                @relation("EventCreatedBy", fields: [createdBy], references: [id])
-  eventOrganizations EventOrganization[]
-  competitions       Competition[]
-  registrations      EventRegistration[]
-  orders             Order[]
-  refunds            Refund[]
-  tickets            Ticket[]
-  checkins           Checkin[]
-  votes              Vote[]
-  comments           Comment[]
-  media              Media[]
-  pricings           EventPricing[]
-  tasks              Task[]
-  displaySettings    EventDisplaySettings?
-  adminDuties        EventAdminDuty[]
+  creator             User                  @relation("EventCreatedBy", fields: [createdBy], references: [id])
+  eventOrganizations  EventOrganization[]
+  competitions        Competition[]
+  registrations       EventRegistration[]
+  orders              Order[]
+  registrationIntents RegistrationIntent[]
+  refunds             Refund[]
+  tickets             Ticket[]
+  checkins            Checkin[]
+  votes               Vote[]
+  comments            Comment[]
+  media               Media[]
+  pricings            EventPricing[]
+  tasks               Task[]
+  displaySettings     EventDisplaySettings?
+  adminDuties         EventAdminDuty[]
 
   @@map("events")
 }
@@ -326,21 +329,22 @@ enum EventStatus {
 }
 
 model EventOrganization {
-  id                          String              @id @default(uuid()) @db.VarChar(36)
-  eventId                     String              @db.VarChar(36)
-  organizationId              String              @db.VarChar(36)
-  commissionParticipantAmount Float               @default(0)
-  commissionVisitorAmount     Float               @default(0)
-  status                      EventOrgStatus      @default(PENDING)
-  joinedAt                    DateTime            @default(now())
-  createdAt                   DateTime            @default(now())
-  updatedAt                   DateTime            @updatedAt
+  id                          String         @id @default(uuid()) @db.VarChar(36)
+  eventId                     String         @db.VarChar(36)
+  organizationId              String         @db.VarChar(36)
+  commissionParticipantAmount Float          @default(0)
+  commissionVisitorAmount     Float          @default(0)
+  status                      EventOrgStatus @default(PENDING)
+  joinedAt                    DateTime       @default(now())
+  createdAt                   DateTime       @default(now())
+  updatedAt                   DateTime       @updatedAt
 
   event        Event        @relation(fields: [eventId], references: [id])
   organization Organization @relation(fields: [organizationId], references: [id])
 
-  registrations EventRegistration[]
-  commissions   Commission[]
+  registrations       EventRegistration[]
+  commissions         Commission[]
+  registrationIntents RegistrationIntent[]
 
   @@unique([eventId, organizationId])
   @@map("event_organizations")
@@ -352,18 +356,64 @@ enum EventOrgStatus {
   SUSPENDED
 }
 
+model RegistrationIntent {
+  id                  String                   @id @default(uuid()) @db.VarChar(36)
+  role                SelfRegistrationRole
+  organizationId      String                   @db.VarChar(36)
+  eventId             String                   @db.VarChar(36)
+  eventOrganizationId String                   @db.VarChar(36)
+  orderId             String                   @unique @db.VarChar(36)
+  userId              String?                  @unique @db.VarChar(36)
+  name                String                   @db.VarChar(120)
+  username            String                   @db.VarChar(60)
+  email               String?                  @db.VarChar(255)
+  phone               String?                  @db.VarChar(30)
+  passwordHash        String                   @db.VarChar(255)
+  age                 Int?
+  weight              Float?
+  avatarUrl           String?                  @db.VarChar(2048)
+  bio                 String?                  @db.VarChar(1000)
+  quantity            Int                      @default(1)
+  emailVerificationId String?                  @db.VarChar(36)
+  competitionEntries  Json?
+  status              RegistrationIntentStatus @default(PENDING)
+  expiresAt           DateTime
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+
+  organization      Organization      @relation(fields: [organizationId], references: [id])
+  event             Event             @relation(fields: [eventId], references: [id])
+  eventOrganization EventOrganization @relation(fields: [eventOrganizationId], references: [id])
+  order             Order             @relation(fields: [orderId], references: [id])
+  user              User?             @relation(fields: [userId], references: [id])
+
+  @@index([status, expiresAt])
+  @@map("registration_intents")
+}
+
+enum RegistrationIntentStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+enum SelfRegistrationRole {
+  PARTICIPANT
+  VISITOR
+}
+
 model Participant {
-  id               String   @id @default(uuid()) @db.VarChar(36)
-  userId           String   @unique @db.VarChar(36)
-  displayName      String?  @db.VarChar(120)
-  dateOfBirth      DateTime?
-  gender           Gender?
-  weight           Float?
-  emergencyName    String?  @db.VarChar(120)
-  emergencyPhone   String?  @db.VarChar(30)
-  profile          Json?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id             String    @id @default(uuid()) @db.VarChar(36)
+  userId         String    @unique @db.VarChar(36)
+  displayName    String?   @db.VarChar(120)
+  dateOfBirth    DateTime?
+  gender         Gender?
+  weight         Float?
+  emergencyName  String?   @db.VarChar(120)
+  emergencyPhone String?   @db.VarChar(30)
+  profile        Json?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
   user          User                @relation(fields: [userId], references: [id])
   registrations EventRegistration[]
@@ -419,22 +469,22 @@ enum RegistrationStatus {
 }
 
 model Competition {
-  id               String            @id @default(uuid()) @db.VarChar(36)
-  eventId          String            @db.VarChar(36)
-  name             String            @db.VarChar(255)
-  slug             String            @db.VarChar(255)
-  type             String            @db.VarChar(50)
-  rules            String?           @db.Text
-  votingEnabled    Boolean           @default(false)
-  preVoteOpenAt    DateTime?
-  preVoteCloseAt   DateTime?
-  liveVoteOpenAt   DateTime?
-  liveVoteCloseAt  DateTime?
-  liveVoteMin      Int               @default(0)
-  liveVoteMax      Int               @default(5)
-  status           CompetitionStatus @default(DRAFT)
-  createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
+  id              String            @id @default(uuid()) @db.VarChar(36)
+  eventId         String            @db.VarChar(36)
+  name            String            @db.VarChar(255)
+  slug            String            @db.VarChar(255)
+  type            String            @db.VarChar(50)
+  rules           String?           @db.Text
+  votingEnabled   Boolean           @default(false)
+  preVoteOpenAt   DateTime?
+  preVoteCloseAt  DateTime?
+  liveVoteOpenAt  DateTime?
+  liveVoteCloseAt DateTime?
+  liveVoteMin     Int               @default(0)
+  liveVoteMax     Int               @default(5)
+  status          CompetitionStatus @default(DRAFT)
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
 
   event      Event      @relation(fields: [eventId], references: [id])
   categories Category[]
@@ -512,24 +562,24 @@ enum WeighInStatus {
 }
 
 model EventPricing {
-  id            String      @id @default(uuid()) @db.VarChar(36)
-  eventId       String      @db.VarChar(36)
-  competitionId String?     @db.VarChar(36)
-  categoryId    String?     @db.VarChar(36)
+  id            String        @id @default(uuid()) @db.VarChar(36)
+  eventId       String        @db.VarChar(36)
+  competitionId String?       @db.VarChar(36)
+  categoryId    String?       @db.VarChar(36)
   chargeType    ChargeType
   amount        Float
-  currency      String      @default("INR") @db.VarChar(3)
+  currency      String        @default("INR") @db.VarChar(3)
   status        PricingStatus @default(ACTIVE)
-  effectiveFrom DateTime    @default(now())
+  effectiveFrom DateTime      @default(now())
   effectiveTo   DateTime?
-  configuredBy  String      @db.VarChar(36)
-  createdAt     DateTime    @default(now())
-  updatedAt     DateTime    @updatedAt
+  configuredBy  String        @db.VarChar(36)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
-  event       Event        @relation(fields: [eventId], references: [id])
-  competition Competition? @relation(fields: [competitionId], references: [id])
-  category    Category?    @relation(fields: [categoryId], references: [id])
-  configurator User        @relation(fields: [configuredBy], references: [id])
+  event        Event        @relation(fields: [eventId], references: [id])
+  competition  Competition? @relation(fields: [competitionId], references: [id])
+  category     Category?    @relation(fields: [categoryId], references: [id])
+  configurator User         @relation(fields: [configuredBy], references: [id])
 
   @@index([eventId, chargeType, competitionId, categoryId, status, effectiveFrom])
   @@map("event_pricings")
@@ -550,7 +600,7 @@ enum PricingStatus {
 model Order {
   id        String      @id @default(uuid()) @db.VarChar(36)
   orderNo   String      @unique @db.VarChar(100)
-  userId    String      @db.VarChar(36)
+  userId    String?     @db.VarChar(36)
   eventId   String      @db.VarChar(36)
   status    OrderStatus @default(PENDING)
   subtotal  Float
@@ -561,12 +611,13 @@ model Order {
   createdAt DateTime    @default(now())
   updatedAt DateTime    @updatedAt
 
-  user     User       @relation(fields: [userId], references: [id])
-  event    Event      @relation(fields: [eventId], references: [id])
-  items    OrderItem[]
-  payments Payment[]
-  refunds  Refund[]
-  commissions Commission[]
+  user               User?               @relation(fields: [userId], references: [id])
+  event              Event               @relation(fields: [eventId], references: [id])
+  items              OrderItem[]
+  payments           Payment[]
+  refunds            Refund[]
+  commissions        Commission[]
+  registrationIntent RegistrationIntent?
 
   @@map("orders")
 }
@@ -580,20 +631,20 @@ enum OrderStatus {
 }
 
 model OrderItem {
-  id                       String          @id @default(uuid()) @db.VarChar(36)
-  orderId                  String          @db.VarChar(36)
-  eventId                  String          @db.VarChar(36)
-  participantId            String?         @db.VarChar(36)
-  registrationCompetitionId String?        @db.VarChar(36)
-  type                     OrderItemType
-  description              String          @db.VarChar(500)
-  quantity                 Int             @default(1)
-  unitAmount               Float
-  totalAmount              Float
-  currency                 String          @default("INR") @db.VarChar(3)
-  status                   OrderItemStatus @default(ACTIVE)
-  createdAt                DateTime        @default(now())
-  updatedAt                DateTime        @updatedAt
+  id                        String          @id @default(uuid()) @db.VarChar(36)
+  orderId                   String          @db.VarChar(36)
+  eventId                   String          @db.VarChar(36)
+  participantId             String?         @db.VarChar(36)
+  registrationCompetitionId String?         @db.VarChar(36)
+  type                      OrderItemType
+  description               String          @db.VarChar(500)
+  quantity                  Int             @default(1)
+  unitAmount                Float
+  totalAmount               Float
+  currency                  String          @default("INR") @db.VarChar(3)
+  status                    OrderItemStatus @default(ACTIVE)
+  createdAt                 DateTime        @default(now())
+  updatedAt                 DateTime        @updatedAt
 
   order                   Order                    @relation(fields: [orderId], references: [id])
   participant             Participant?             @relation(fields: [participantId], references: [id])
@@ -645,33 +696,33 @@ enum PaymentStatus {
 }
 
 model Refund {
-  id           String       @id @default(uuid()) @db.VarChar(36)
-  refundNo     String       @unique @db.VarChar(100)
-  orderId      String       @db.VarChar(36)
-  orderItemId  String       @db.VarChar(36)
-  eventId      String       @db.VarChar(36)
-  userId       String       @db.VarChar(36)
-  participantId String?     @db.VarChar(36)
-  refundType   RefundType
-  reason       String       @db.VarChar(2000)
-  amount       Float
-  currency     String       @default("INR") @db.VarChar(3)
-  status       RefundStatus @default(PENDING)
-  initiatedBy  String       @db.VarChar(36)
-  approvedBy   String?      @db.VarChar(36)
-  processedAt  DateTime?
-  providerRef  String?      @db.VarChar(255)
-  metadata     Json?
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
+  id            String       @id @default(uuid()) @db.VarChar(36)
+  refundNo      String       @unique @db.VarChar(100)
+  orderId       String       @db.VarChar(36)
+  orderItemId   String       @db.VarChar(36)
+  eventId       String       @db.VarChar(36)
+  userId        String       @db.VarChar(36)
+  participantId String?      @db.VarChar(36)
+  refundType    RefundType
+  reason        String       @db.VarChar(2000)
+  amount        Float
+  currency      String       @default("INR") @db.VarChar(3)
+  status        RefundStatus @default(PENDING)
+  initiatedBy   String       @db.VarChar(36)
+  approvedBy    String?      @db.VarChar(36)
+  processedAt   DateTime?
+  providerRef   String?      @db.VarChar(255)
+  metadata      Json?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
 
-  order       Order       @relation(fields: [orderId], references: [id])
-  orderItem   OrderItem   @relation(fields: [orderItemId], references: [id])
-  event       Event       @relation(fields: [eventId], references: [id])
-  user        User        @relation("RefundUserId", fields: [userId], references: [id])
+  order       Order        @relation(fields: [orderId], references: [id])
+  orderItem   OrderItem    @relation(fields: [orderItemId], references: [id])
+  event       Event        @relation(fields: [eventId], references: [id])
+  user        User         @relation("RefundUserId", fields: [userId], references: [id])
   participant Participant? @relation(fields: [participantId], references: [id])
-  initiator   User        @relation("RefundInitiatedBy", fields: [initiatedBy], references: [id])
-  approver    User?       @relation("RefundApprovedBy", fields: [approvedBy], references: [id])
+  initiator   User         @relation("RefundInitiatedBy", fields: [initiatedBy], references: [id])
+  approver    User?        @relation("RefundApprovedBy", fields: [approvedBy], references: [id])
 
   @@map("refunds")
 }
@@ -735,26 +786,26 @@ model Checkin {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  ticket      Ticket @relation(fields: [ticketId], references: [id])
-  event       Event  @relation(fields: [eventId], references: [id])
-  checkedByUser User? @relation("CheckedInBy", fields: [checkedInBy], references: [id])
+  ticket        Ticket @relation(fields: [ticketId], references: [id])
+  event         Event  @relation(fields: [eventId], references: [id])
+  checkedByUser User?  @relation("CheckedInBy", fields: [checkedInBy], references: [id])
 
   @@map("checkins")
 }
 
 model Result {
-  id                       String       @id @default(uuid()) @db.VarChar(36)
-  registrationCompetitionId String      @unique @db.VarChar(36)
-  score                    Float?
-  rank                     Int?
-  points                   Float        @default(0)
-  performance              Json?
-  status                   ResultStatus @default(LIVE)
-  verifiedBy               String?      @db.VarChar(36)
-  verifiedAt               DateTime?
-  updatedBy                String?      @db.VarChar(36)
-  createdAt                DateTime     @default(now())
-  updatedAt                DateTime     @updatedAt
+  id                        String       @id @default(uuid()) @db.VarChar(36)
+  registrationCompetitionId String       @unique @db.VarChar(36)
+  score                     Float?
+  rank                      Int?
+  points                    Float        @default(0)
+  performance               Json?
+  status                    ResultStatus @default(LIVE)
+  verifiedBy                String?      @db.VarChar(36)
+  verifiedAt                DateTime?
+  updatedBy                 String?      @db.VarChar(36)
+  createdAt                 DateTime     @default(now())
+  updatedAt                 DateTime     @updatedAt
 
   registrationCompetition RegistrationCompetition @relation(fields: [registrationCompetitionId], references: [id])
   verifier                User?                   @relation("VerifiedBy", fields: [verifiedBy], references: [id])
@@ -766,16 +817,16 @@ model Result {
 }
 
 model ResultDispute {
-  id         String    @id @default(uuid()) @db.VarChar(36)
-  resultId   String    @db.VarChar(36)
-  participantUserId String @db.VarChar(36)
-  reason     String    @db.VarChar(2000)
-  status     String    @default("OPEN") @db.VarChar(20)
-  resolvedBy String?   @db.VarChar(36)
-  resolution String?   @db.VarChar(2000)
-  createdAt  DateTime  @default(now())
-  resolvedAt DateTime?
-  result     Result    @relation(fields: [resultId], references: [id])
+  id                String    @id @default(uuid()) @db.VarChar(36)
+  resultId          String    @db.VarChar(36)
+  participantUserId String    @db.VarChar(36)
+  reason            String    @db.VarChar(2000)
+  status            String    @default("OPEN") @db.VarChar(20)
+  resolvedBy        String?   @db.VarChar(36)
+  resolution        String?   @db.VarChar(2000)
+  createdAt         DateTime  @default(now())
+  resolvedAt        DateTime?
+  result            Result    @relation(fields: [resultId], references: [id])
 
   @@index([resultId, status])
   @@map("result_disputes")
@@ -788,15 +839,15 @@ enum ResultStatus {
 }
 
 model ResultAttempt {
-  id        String   @id @default(uuid()) @db.VarChar(36)
-  resultId  String   @db.VarChar(36)
-  attemptNo Int
-  value     Float
-  unit      String?  @db.VarChar(50)
-  successful Boolean @default(true)
-  metadata  Json?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id         String   @id @default(uuid()) @db.VarChar(36)
+  resultId   String   @db.VarChar(36)
+  attemptNo  Int
+  value      Float
+  unit       String?  @db.VarChar(50)
+  successful Boolean  @default(true)
+  metadata   Json?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
   result Result @relation(fields: [resultId], references: [id])
 
@@ -805,20 +856,20 @@ model ResultAttempt {
 }
 
 model Vote {
-  id           String   @id @default(uuid()) @db.VarChar(36)
-  voterUserId  String   @db.VarChar(36)
-  eventId      String   @db.VarChar(36)
-  competitionId String  @db.VarChar(36)
-  participantId String  @db.VarChar(36)
-  voteType     VoteType
-  voteValue    Float
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id            String   @id @default(uuid()) @db.VarChar(36)
+  voterUserId   String   @db.VarChar(36)
+  eventId       String   @db.VarChar(36)
+  competitionId String   @db.VarChar(36)
+  participantId String   @db.VarChar(36)
+  voteType      VoteType
+  voteValue     Float
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
   voter       User        @relation(fields: [voterUserId], references: [id])
   event       Event       @relation(fields: [eventId], references: [id])
   competition Competition @relation(fields: [competitionId], references: [id])
-  participant Participant  @relation(fields: [participantId], references: [id])
+  participant Participant @relation(fields: [participantId], references: [id])
 
   // One vote of each type per voter, competition, and participant.
   @@unique([voterUserId, competitionId, participantId, voteType], map: "votes_voter_competition_participant_type_key")
@@ -889,29 +940,29 @@ enum CommissionStatus {
 }
 
 model Media {
-  id         String          @id @default(uuid()) @db.VarChar(36)
-  eventId    String?         @db.VarChar(36)
-  organizationId String?     @db.VarChar(36)
-  uploadedBy String          @db.VarChar(36)
-  type       MediaType
-  url        String          @db.VarChar(2048)
-  storageKey String?         @db.VarChar(500)
-  title      String?         @db.VarChar(255)
-  caption    String?         @db.VarChar(1000)
-  tags       Json?
-  visibility MediaVisibility @default(PUBLIC)
+  id               String                @id @default(uuid()) @db.VarChar(36)
+  eventId          String?               @db.VarChar(36)
+  organizationId   String?               @db.VarChar(36)
+  uploadedBy       String                @db.VarChar(36)
+  type             MediaType
+  url              String                @db.VarChar(2048)
+  storageKey       String?               @db.VarChar(500)
+  title            String?               @db.VarChar(255)
+  caption          String?               @db.VarChar(1000)
+  tags             Json?
+  visibility       MediaVisibility       @default(PUBLIC)
   moderationStatus MediaModerationStatus @default(APPROVED)
-  moderatedAt DateTime?
-  moderationNote String? @db.VarChar(500)
-  metadata   Json?
-  createdAt  DateTime        @default(now())
-  updatedAt  DateTime        @updatedAt
+  moderatedAt      DateTime?
+  moderationNote   String?               @db.VarChar(500)
+  metadata         Json?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
 
-  event    Event? @relation(fields: [eventId], references: [id])
-  organization Organization? @relation(fields: [organizationId], references: [id])
-  uploader User  @relation(fields: [uploadedBy], references: [id])
-  likes MediaLike[]
-  comments MediaComment[]
+  event        Event?         @relation(fields: [eventId], references: [id])
+  organization Organization?  @relation(fields: [organizationId], references: [id])
+  uploader     User           @relation(fields: [uploadedBy], references: [id])
+  likes        MediaLike[]
+  comments     MediaComment[]
 
   @@index([eventId, visibility, createdAt])
   @@index([organizationId, createdAt])
@@ -933,12 +984,12 @@ model MediaLike {
 }
 
 model MediaComment {
-  id        String   @id @default(uuid()) @db.VarChar(36)
-  mediaId   String   @db.VarChar(36)
-  authorUserId String @db.VarChar(36)
-  body      String   @db.VarChar(1000)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id           String   @id @default(uuid()) @db.VarChar(36)
+  mediaId      String   @db.VarChar(36)
+  authorUserId String   @db.VarChar(36)
+  body         String   @db.VarChar(1000)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   media  Media @relation(fields: [mediaId], references: [id], onDelete: Cascade)
   author User  @relation(fields: [authorUserId], references: [id], onDelete: Cascade)

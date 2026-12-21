@@ -1,10 +1,11 @@
 import { Router } from 'express';
+import jwt from 'jsonwebtoken';
 import {
   AuditLog, Commission, Competition, Event, EventOrganization, EventRegistration,
-  Order, OrderItem, OrganizationMember, Payment, Refund, RegistrationCompetition,
+  Order, OrderItem, OrganizationMember, Payment, Refund, RegistrationCompetition, RegistrationIntent,
   Ticket, User, prisma,
 } from '../../models/index.js';
-import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
+import { allowRoles, hasRole, requireAuth, signToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 import { resolveEventPrice } from '../../shared/pricing.js';
 import { env } from '../../config/env.js';
@@ -17,7 +18,30 @@ import { notifyRefundProcessed } from '../../services/notifications.js';
 
 export const commerceRouter = Router();
 
+async function requirePaymentAuth(req, _res, next) {
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
+  if (!token) return next(new AppError('Authentication required', 401));
+  try {
+    const payload = jwt.verify(token, env.jwtSecret, {
+      algorithms: ['HS256'], issuer: env.jwtIssuer, audience: env.jwtAudience,
+    });
+    if (payload.kind === 'REGISTRATION') {
+      const intent = await RegistrationIntent.findUnique({ where: { id: payload.sub } });
+      if (!intent || intent.status !== 'PENDING' || intent.expiresAt <= new Date()) {
+        throw new AppError('Registration checkout session has expired', 401);
+      }
+      req.registrationIntent = intent;
+      req.roles = [];
+      return next();
+    }
+    return requireAuth(req, _res, next);
+  } catch (error) {
+    return next(error.name === 'JsonWebTokenError' ? new AppError('Invalid access token', 401) : error);
+  }
+}
+
 function canActOnOrder(req, order) {
+  if (req.registrationIntent) return order.metadata?.registrationIntentId === req.registrationIntent.id;
   if (hasRole(req, 'OWNER') || order.userId === req.user.id) return true;
   const orgId = order.metadata?.organizationId;
   return Boolean(orgId && hasRole(req, 'ORG_ADMIN', 'ORGANIZATION', orgId));
@@ -245,7 +269,7 @@ commerceRouter.get('/orders/:orderId', requireAuth, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-commerceRouter.post('/payments/checkout', requireAuth, async (req, res, next) => {
+commerceRouter.post('/payments/checkout', requirePaymentAuth, async (req, res, next) => {
   try {
     const order = await Order.findUnique({ where: { id: req.body.orderId } });
     if (!order) throw new AppError('Order not found', 404);
@@ -270,7 +294,7 @@ commerceRouter.post('/payments/checkout', requireAuth, async (req, res, next) =>
   } catch (error) { next(error); }
 });
 
-commerceRouter.post('/payments/razorpay/create-order', requireAuth, async (req, res, next) => {
+commerceRouter.post('/payments/razorpay/create-order', requirePaymentAuth, async (req, res, next) => {
   try {
     if (env.paymentProvider !== 'RAZORPAY') throw new AppError('Razorpay payments are not enabled', 501);
     const order = await Order.findUnique({ where: { id: req.body.orderId } });
@@ -291,7 +315,7 @@ commerceRouter.post('/payments/razorpay/create-order', requireAuth, async (req, 
   } catch (error) { next(error); }
 });
 
-commerceRouter.post('/payments/razorpay/verify-payment', requireAuth, async (req, res, next) => {
+commerceRouter.post('/payments/razorpay/verify-payment', requirePaymentAuth, async (req, res, next) => {
   try {
     if (env.paymentProvider !== 'RAZORPAY') throw new AppError('Razorpay payments are not enabled', 501);
     const { razorpay_payment_id: paymentId, razorpay_order_id: providerOrderId, razorpay_signature: signature, orderId } = req.body;
@@ -311,11 +335,11 @@ commerceRouter.post('/payments/razorpay/verify-payment', requireAuth, async (req
       providerPaymentId: paymentId,
       rawWebhook: { providerOrderId, signatureVerified: true },
     });
-    res.status(200).json({ verified: true, payment: result.payment, tickets: result.tickets });
+    res.status(200).json({ verified: true, payment: result.payment, tickets: result.tickets, token: result.registrationUser ? signToken(result.registrationUser) : undefined });
   } catch (error) { next(error); }
 });
 
-commerceRouter.post('/payments/mock/simulate', requireAuth, async (req, res, next) => {
+commerceRouter.post('/payments/mock/simulate', requirePaymentAuth, async (req, res, next) => {
   try {
     assertMockGatewayEnabled();
     const { orderId, providerPaymentId, outcome = 'CAPTURED', failureReason } = req.body;
@@ -340,8 +364,8 @@ commerceRouter.post('/payments/mock/simulate', requireAuth, async (req, res, nex
       return res.status(200).json({ payment, orderStatus: order.status, mode: 'MOCK' });
     }
 
-    const { payment, tickets } = await captureOrderPayment(order.id, event);
-    return res.status(201).json({ payment, tickets, mode: 'MOCK' });
+    const result = await captureOrderPayment(order.id, event);
+    return res.status(201).json({ payment: result.payment, tickets: result.tickets, mode: 'MOCK', token: result.registrationUser ? signToken(result.registrationUser) : undefined });
   } catch (error) { next(error); }
 });
 
@@ -360,7 +384,7 @@ commerceRouter.post('/payments/record', requireAuth, allowRoles('OWNER'), async 
   } catch (error) { next(error); }
 });
 
-commerceRouter.post('/payments/mock', requireAuth, async (req, res, next) => {
+commerceRouter.post('/payments/mock', requirePaymentAuth, async (req, res, next) => {
   try {
     assertMockGatewayEnabled();
     const order = await Order.findUnique({ where: { id: req.body.orderId } });
@@ -380,8 +404,8 @@ commerceRouter.post('/payments/mock', requireAuth, async (req, res, next) => {
       return res.status(200).json({ payment, orderStatus: order.status, mode: 'MOCK' });
     }
 
-    const { payment, tickets } = await captureOrderPayment(order.id, event);
-    res.status(201).json({ payment, tickets, mode: 'MOCK' });
+    const result = await captureOrderPayment(order.id, event);
+    res.status(201).json({ payment: result.payment, tickets: result.tickets, mode: 'MOCK', token: result.registrationUser ? signToken(result.registrationUser) : undefined });
   } catch (error) { next(error); }
 });
 

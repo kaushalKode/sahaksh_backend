@@ -18,13 +18,12 @@ import {
   Participant,
   RegistrationCompetition,
   Result, SiteSettings, Sponsor,
-  Role,
   User,
   UserRole,
   Vote,
   prisma,
 } from '../../models/index.js';
-import { signToken } from '../../shared/auth.js';
+import { signRegistrationToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 import { resolveEventPrice } from '../../shared/pricing.js';
 import {
@@ -33,11 +32,9 @@ import {
   parseAvatarUrl,
   parseBio,
   parseWeight,
-  publicUserFields,
 } from '../../shared/users.js';
 import { refNo } from '../commerce/gateway.js';
 import { resolveCategoryForWeight } from '../../shared/categories.js';
-import { notifyOnboarding } from '../../services/notifications.js';
 
 export const publicRouter = Router();
 
@@ -656,12 +653,21 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
     const cleanAvatar = parseAvatarUrl(avatarUrl);
     const cleanBio = parseBio(bio);
 
-    const [roleDoc, event, eventOrganization] = await Promise.all([
-      Role.findUnique({ where: { code: role } }),
+    const existingAccount = await User.findFirst({
+      where: {
+        OR: [
+          ...(email ? [{ email: String(email).trim().toLowerCase() }] : []),
+          ...(phone ? [{ phone: String(phone).trim() }] : []),
+          ...(cleanUsername ? [{ username: cleanUsername }] : []),
+        ],
+      },
+    });
+    if (existingAccount) throw new AppError('An account with this email, phone, or username already exists', 409);
+
+    const [event, eventOrganization] = await Promise.all([
       Event.findUnique({ where: { id: eventId } }),
       EventOrganization.findFirst({ where: { eventId, organizationId: organization.id, status: 'APPROVED' } }),
     ]);
-    if (!roleDoc) throw new AppError('System roles have not been seeded', 503);
     if (!event) throw new AppError('Event not found', 404);
     if (event.status === 'CANCELLED' || event.status === 'DRAFT') {
       throw new AppError('Event is not open for public registration', 422);
@@ -679,12 +685,6 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
 
     if (role === 'PARTICIPANT') {
       const now = new Date();
-      console.log(event);
-      console.log(now < event.registrationStart);
-      console.log(now > event.registrationEnd);
-      console.log(now <= event.startAt);
-      console.log(!event.registrationStart);
-      console.log(!event.registrationEnd);
       if (
         !event.registrationStart ||
         !event.registrationEnd ||
@@ -742,7 +742,102 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       ticketPricing = await resolveEventPrice({ eventId, chargeType: 'TICKET' });
     }
 
-    const txResult = await prisma.$transaction(async (tx) => {
+    // Keep the account-less order and registration payload until payment capture.
+    // The legacy creation block below is intentionally unreachable and is kept
+    // temporarily as a migration aid for deployments that still have old mocks.
+    const intentId = crypto.randomUUID();
+    const total = role === 'PARTICIPANT'
+      ? resolvedEntryPrices.reduce((sum, pricing) => sum + pricing.amount, 0)
+      : ticketPricing.amount * ticketQty;
+    const currency = role === 'PARTICIPANT' ? (resolvedEntryPrices[0]?.currency ?? 'INR') : ticketPricing.currency;
+    const pendingResult = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          orderNo: refNo('ORD'),
+          userId: null,
+          eventId,
+          subtotal: total,
+          total,
+          currency,
+          metadata: { registrationIntentId: intentId, organizationId: organization.id, eventOrganizationId: eventOrganization.id },
+        },
+      });
+      const intent = await tx.registrationIntent.create({
+        data: {
+          id: intentId,
+          role,
+          organizationId: organization.id,
+          eventId,
+          eventOrganizationId: eventOrganization.id,
+          orderId: order.id,
+          name: String(name).trim(),
+          username: cleanUsername,
+          email: email ? String(email).toLowerCase().trim() : null,
+          phone: phone ? String(phone).trim() : null,
+          passwordHash,
+          age: cleanAge,
+          weight: cleanWeight,
+          avatarUrl: cleanAvatar,
+          bio: cleanBio,
+          quantity: ticketQty,
+          emailVerificationId: verifiedEmail?.id ?? null,
+          competitionEntries: role === 'PARTICIPANT'
+            ? normalizedEntries.map((entry, index) => ({
+              ...entry,
+              entryFee: resolvedEntryPrices[index].amount,
+              currency: resolvedEntryPrices[index].currency,
+            }))
+            : undefined,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        },
+      });
+      const items = [];
+      if (role === 'PARTICIPANT') {
+        for (let i = 0; i < normalizedEntries.length; i++) {
+          items.push(await tx.orderItem.create({
+            data: {
+              orderId: order.id, eventId, type: 'COMPETITION_ENTRY', description: 'Competition entry',
+              quantity: 1, unitAmount: resolvedEntryPrices[i].amount, totalAmount: resolvedEntryPrices[i].amount,
+              currency: resolvedEntryPrices[i].currency,
+            },
+          }));
+        }
+      } else {
+        for (let i = 0; i < ticketQty; i++) {
+          items.push(await tx.orderItem.create({
+            data: {
+              orderId: order.id, eventId, type: 'TICKET', description: `${event.name} â€” Visitor Ticket`,
+              quantity: 1, unitAmount: ticketPricing.amount, totalAmount: ticketPricing.amount, currency: ticketPricing.currency,
+            },
+          }));
+        }
+      }
+      return { intent, order, items };
+    });
+    const registrationToken = signRegistrationToken(pendingResult.intent);
+    return res.status(201).json({
+      user: {
+        name: pendingResult.intent.name,
+        username: pendingResult.intent.username,
+        email: pendingResult.intent.email,
+        phone: pendingResult.intent.phone,
+        age: pendingResult.intent.age,
+        weight: pendingResult.intent.weight,
+      },
+      registrationToken,
+      // Backwards-compatible alias; this is a checkout token, not an account token.
+      token: registrationToken,
+      membership: null,
+      participant: null,
+      organization: { id: organization.id, name: organization.name, slug: organization.slug, inviteCode: organization.inviteCode },
+      eventOrganization,
+      registration: null,
+      competitionEntries: [],
+      order: pendingResult.order,
+      items: pendingResult.items,
+    });
+
+    /* Legacy account-first implementation retained only in source history.
       if (verifiedEmail) {
         const consumed = await tx.emailVerification.updateMany({
           where: { id: verifiedEmail.id, email: String(email).trim().toLowerCase(), verifiedAt: { not: null }, consumedAt: null, expiresAt: { gt: new Date() } },
@@ -924,5 +1019,6 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       order: txResult.order,
       items: txResult.items,
     });
+    */
   } catch (error) { next(error); }
 });

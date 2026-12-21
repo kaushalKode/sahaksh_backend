@@ -2,10 +2,103 @@ import crypto from 'node:crypto';
 import { prisma } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors.js';
-import { notifyPaymentCaptured } from '../../services/notifications.js';
+import { notifyOnboarding, notifyPaymentCaptured } from '../../services/notifications.js';
 
 export const refNo = (prefix) => `${prefix}-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 const generateQrToken = () => crypto.randomBytes(32).toString('base64url');
+
+async function materializeRegistrationIntent(tx, order) {
+  const intentId = order.metadata?.registrationIntentId;
+  if (!intentId) return { order, user: null };
+
+  const intent = await tx.registrationIntent.findUnique({ where: { id: intentId } });
+  if (!intent || intent.orderId !== order.id) throw new AppError('Registration checkout session not found', 404);
+  if (intent.status !== 'PENDING' || intent.expiresAt <= new Date()) {
+    throw new AppError('Registration checkout session has expired', 422);
+  }
+
+  if (intent.emailVerificationId) {
+    const consumed = await tx.emailVerification.updateMany({
+      where: {
+        id: intent.emailVerificationId,
+        email: intent.email,
+        verifiedAt: { not: null },
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      data: { consumedAt: new Date() },
+    });
+    if (consumed.count !== 1) throw new AppError('Email verification is required before registration and payment', 422);
+  }
+
+  const role = await tx.role.findUnique({ where: { code: intent.role } });
+  if (!role) throw new AppError('System roles have not been seeded', 503);
+  const user = await tx.user.create({
+    data: {
+      name: intent.name,
+      username: intent.username,
+      email: intent.email,
+      phone: intent.phone,
+      age: intent.age,
+      weight: intent.weight,
+      avatarUrl: intent.avatarUrl,
+      bio: intent.bio,
+      passwordHash: intent.passwordHash,
+      status: 'ACTIVE',
+    },
+  });
+  await tx.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType: 'GLOBAL' } });
+  await tx.organizationMember.create({ data: { organizationId: intent.organizationId, userId: user.id, status: 'ACTIVE' } });
+
+  let participant = null;
+  let registration = null;
+  if (intent.role === 'PARTICIPANT') {
+    participant = await tx.participant.create({ data: { userId: user.id, displayName: user.name, weight: intent.weight } });
+    registration = await tx.eventRegistration.create({
+      data: {
+        eventId: intent.eventId,
+        participantId: participant.id,
+        eventOrganizationId: intent.eventOrganizationId,
+        registrationNo: `REG-${Date.now()}-${crypto.randomUUID().slice(-6).toUpperCase()}`,
+        registeredBy: user.id,
+        status: 'PENDING',
+      },
+    });
+    const entries = Array.isArray(intent.competitionEntries) ? intent.competitionEntries : [];
+    const items = await tx.orderItem.findMany({ where: { orderId: order.id, status: 'ACTIVE' }, orderBy: { createdAt: 'asc' } });
+    for (let i = 0; i < entries.length; i++) {
+      const requested = entries[i];
+      const entry = await tx.registrationCompetition.create({
+        data: {
+          eventRegistrationId: registration.id,
+          competitionId: requested.competitionId,
+          categoryId: requested.categoryId ?? null,
+          entryFee: requested.entryFee,
+          currency: requested.currency,
+          registeredWeight: intent.weight,
+          weighInStatus: 'PENDING',
+          status: 'PENDING',
+        },
+      });
+      if (!items[i]) throw new AppError('Registration order is invalid', 422);
+      await tx.orderItem.update({ where: { id: items[i].id }, data: { participantId: participant.id, registrationCompetitionId: entry.id } });
+    }
+  }
+
+  const metadata = { ...(order.metadata ?? {}), ...(intent.role === 'VISITOR' ? { ticketHolderUserId: user.id } : {}) };
+  const updatedOrder = await tx.order.update({ where: { id: order.id }, data: { userId: user.id, metadata } });
+  await tx.registrationIntent.update({ where: { id: intent.id }, data: { status: 'COMPLETED', userId: user.id } });
+  await tx.auditLog.create({
+    data: {
+      actorUserId: user.id,
+      entityType: intent.role === 'PARTICIPANT' ? 'EventRegistration' : 'Order',
+      entityId: intent.role === 'PARTICIPANT' ? registration.id : order.id,
+      action: intent.role === 'PARTICIPANT' ? 'ORG_LINK_PARTICIPANT_SELF_REGISTERED' : 'ORG_LINK_VISITOR_SELF_REGISTERED',
+      afterJson: { userId: user.id, organizationId: intent.organizationId, orderId: order.id },
+    },
+  });
+  return { order: updatedOrder, user, participant, registration, role: intent.role };
+}
 
 export function assertMockGatewayEnabled() {
   if (!env.enableMockPayments || env.nodeEnv === 'production') {
@@ -183,9 +276,12 @@ async function issueTicketsAndVisitorCommission(tx, order, ticketItems) {
 
 export async function captureOrderPayment(orderId, { provider, providerPaymentId, rawWebhook = null }) {
   const result = await prisma.$transaction(async (tx) => {
-    const order = await tx.order.findUnique({ where: { id: orderId } });
+    let order = await tx.order.findUnique({ where: { id: orderId } });
     if (!order) throw new AppError('Order not found', 404);
     if (order.status !== 'PENDING') throw new AppError('Only pending orders can be recorded as paid', 422);
+
+    const materialized = await materializeRegistrationIntent(tx, order);
+    order = materialized.order;
 
     const existingPayment = await tx.payment.findUnique({ where: { providerPaymentId } });
     let payment;
@@ -224,8 +320,11 @@ export async function captureOrderPayment(orderId, { provider, providerPaymentId
     const tickets = [...participantTickets, ...visitorTickets];
     await tx.order.update({ where: { id: order.id }, data: { status: 'PAID' } });
 
-    return { orderId: order.id, payment, tickets };
+    return { orderId: order.id, payment, tickets, registrationUser: materialized.user, registrationRole: materialized.role };
   });
+  if (result.registrationUser) {
+    void notifyOnboarding(result.registrationUser, result.registrationRole).catch((error) => console.error('[notifications] onboarding failed:', error));
+  }
   void notifyPaymentCaptured(result.orderId).catch((error) => console.error('[notifications] payment failed:', error));
   return result;
 }

@@ -20,6 +20,7 @@ export const Organization            = prisma.organization;
 export const OrganizationMember      = prisma.organizationMember;
 export const Event                   = prisma.event;
 export const EventOrganization       = prisma.eventOrganization;
+export const RegistrationIntent      = prisma.registrationIntent;
 export const Participant             = prisma.participant;
 export const EventRegistration       = prisma.eventRegistration;
 export const Competition             = prisma.competition;
@@ -44,7 +45,7 @@ export const AuditLog                = prisma.auditLog;
 
 export const ALL_MODELS = {
   User, SiteSettings, WhatsAppOtp, Sponsor, Task, Role, UserRole, Organization, OrganizationMember,
-  Event, EventOrganization, Participant, EventRegistration, EmailVerification,
+  Event, EventOrganization, RegistrationIntent, Participant, EventRegistration, EmailVerification,
   Competition, Category, RegistrationCompetition, EventPricing,
   Order, OrderItem, Payment, Refund, Ticket, Checkin,
   Result, ResultAttempt, Vote, Comment, Commission, Media, MediaLike, MediaComment, AuditLog,

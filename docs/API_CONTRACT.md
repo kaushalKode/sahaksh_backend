@@ -324,7 +324,7 @@ the contract is exhaustive.
 | GET | `/public/events` | None | None | `200 Event[]` public events only | `500` |
 | GET | `/public/participants/:participantId` | None | Path: `participantId` | `200` public participant profile and public event/competition summary | `404` |
 | GET | `/public/organizations/:codeOrSlug` | None | Path: organization invite `code` or organization `slug` | `200` public organization profile/roster summary | `404` |
-| POST | `/public/organizations/:codeOrSlug/register` | None | JSON registration fields accepted by the invite flow (name, contact, password, `emailVerificationId` when an email is supplied, and optional participant profile fields) | Email registrations require a matching, verified, unconsumed email verification ID; the ID is consumed transactionally before the participant order/payment is created. | `201` created user, membership, participant, and pending order when applicable | `404`, `409`, `422`, `503` |
+| POST | `/public/organizations/:codeOrSlug/register` | None | JSON registration fields accepted by the invite flow (name, contact, password, `emailVerificationId` when an email is supplied, and optional participant profile fields) | Email registrations require a matching, verified, unconsumed email verification ID. The endpoint creates only a pending registration intent and unpaid order; the email verification is consumed and the user, membership, participant, and event registration are created atomically after successful payment capture. The response includes `registrationToken` for checkout. | `201` pending registration intent and order | `404`, `409`, `422`, `503` |
 
 ### Media upload and moderation
 

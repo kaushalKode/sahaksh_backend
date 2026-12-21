@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { AppError } from './errors.js';
-import { User, UserRole, prisma } from '../models/index.js';
+import { RegistrationIntent, User, UserRole, prisma } from '../models/index.js';
 
 // Routes not explicitly mapped here do not confer event-admin privileges.
 function eventDutyForRequest(req) {
@@ -29,6 +29,16 @@ export function signToken(user) {
   );
 }
 
+// This is deliberately not an account token. It only authorizes checkout for
+// one pending registration intent and cannot be used to access user APIs.
+export function signRegistrationToken(intent) {
+  return jwt.sign(
+    { sub: intent.id, kind: 'REGISTRATION' },
+    env.jwtSecret,
+    { expiresIn: env.jwtExpiresIn, algorithm: 'HS256', issuer: env.jwtIssuer, audience: env.jwtAudience },
+  );
+}
+
 export async function requireAuth(req, _res, next) {
   try {
     const token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
@@ -38,6 +48,13 @@ export async function requireAuth(req, _res, next) {
       issuer: env.jwtIssuer,
       audience: env.jwtAudience,
     });
+    if (payload.kind === 'REGISTRATION') {
+      const intent = await RegistrationIntent.findUnique({ where: { id: payload.sub } });
+      if (!intent || intent.status !== 'COMPLETED' || !intent.userId) {
+        throw new AppError('Payment is required before accessing the account', 401);
+      }
+      payload.sub = intent.userId;
+    }
     const user = await User.findUnique({ where: { id: payload.sub } });
     if (!user || user.status !== 'ACTIVE') throw new AppError('Account is not active', 401);
     if ((payload.tv ?? 0) !== user.tokenVersion) throw new AppError('Access token has been revoked', 401);
