@@ -64,19 +64,37 @@ export async function resolveCompetitionEntryPrices({ eventId, entries }) {
     const selected = new Set(ids);
     const bundle = packages
       .filter((pricing) => Array.isArray(pricing.competitionIds)
-        && pricing.competitionIds.length > 0
+        && pricing.competitionIds.length >= 2
         && pricing.competitionIds.every((id) => selected.has(String(id))))
       .sort((a, b) => b.competitionIds.length - a.competitionIds.length)[0];
     if (bundle) {
-      const registrationPrice = await resolveEventPrice({ eventId, chargeType: 'EVENT_REGISTRATION' });
-      const cents = Math.round((Number(bundle.amount) + Number(registrationPrice.amount)) * 100);
-      const baseCents = Math.floor(cents / entries.length);
+      const bundledIds = new Set(bundle.competitionIds.map(String));
+      const bundledEntries = entries.filter((entry) => bundledIds.has(String(entry.competitionId)));
+      const uncoveredEntries = entries.filter((entry) => !bundledIds.has(String(entry.competitionId)));
+      const cents = Math.round(Number(bundle.amount) * 100);
+      const baseCents = Math.floor(cents / bundledEntries.length);
       let remainingCents = cents;
-      return entries.map((entry, index) => {
-        const amountCents = index === entries.length - 1 ? remainingCents : baseCents;
+      const resolvedByCompetition = new Map();
+      bundledEntries.forEach((entry, index) => {
+        const amountCents = index === bundledEntries.length - 1 ? remainingCents : baseCents;
         remainingCents -= amountCents;
-        return { id: bundle.id, amount: amountCents / 100, currency: bundle.currency, chargeType: bundle.chargeType };
+        resolvedByCompetition.set(String(entry.competitionId), {
+          id: bundle.id,
+          amount: amountCents / 100,
+          currency: bundle.currency,
+          chargeType: bundle.chargeType,
+        });
       });
+      const uncoveredPrices = await Promise.all(uncoveredEntries.map((entry, index) => resolveEventPrice({
+        eventId,
+        competitionId: entry.competitionId,
+        categoryId: entry.categoryId ?? null,
+        chargeType: index === 0 ? 'EVENT_REGISTRATION' : 'COMPETITION_ENTRY',
+      })));
+      uncoveredEntries.forEach((entry, index) => {
+        resolvedByCompetition.set(String(entry.competitionId), uncoveredPrices[index]);
+      });
+      return entries.map((entry) => resolvedByCompetition.get(String(entry.competitionId)));
     }
   }
   return Promise.all(entries.map((entry, index) => resolveEventPrice({
