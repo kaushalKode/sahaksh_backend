@@ -1,6 +1,13 @@
 import { EventPricing } from '../models/index.js';
 import { AppError } from './errors.js';
 
+export const GST_RATE_PERCENT = 18;
+
+export function calculateGstAmount(subtotal) {
+  return Math.round(Number(subtotal) * GST_RATE_PERCENT) / 100;
+}
+
+
 export async function resolveEventPrice({ eventId, competitionId = null, categoryId = null, chargeType }) {
   const now = new Date();
   const activeAt = {
@@ -54,12 +61,15 @@ export async function resolveCompetitionEntryPrices({ eventId, entries }) {
       },
       orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
     });
-    const selected = [...ids].sort();
-    const bundle = packages.find((pricing) => Array.isArray(pricing.competitionIds)
-      && pricing.competitionIds.length === selected.length
-      && [...pricing.competitionIds].map(String).sort().every((id, index) => id === selected[index]));
+    const selected = new Set(ids);
+    const bundle = packages
+      .filter((pricing) => Array.isArray(pricing.competitionIds)
+        && pricing.competitionIds.length > 0
+        && pricing.competitionIds.every((id) => selected.has(String(id))))
+      .sort((a, b) => b.competitionIds.length - a.competitionIds.length)[0];
     if (bundle) {
-      const cents = Math.round(Number(bundle.amount) * 100);
+      const registrationPrice = await resolveEventPrice({ eventId, chargeType: 'EVENT_REGISTRATION' });
+      const cents = Math.round((Number(bundle.amount) + Number(registrationPrice.amount)) * 100);
       const baseCents = Math.floor(cents / entries.length);
       let remainingCents = cents;
       return entries.map((entry, index) => {

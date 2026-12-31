@@ -7,7 +7,7 @@ import {
 } from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth, signToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { resolveEventPrice } from '../../shared/pricing.js';
+import { calculateGstAmount, resolveEventPrice } from '../../shared/pricing.js';
 import { env } from '../../config/env.js';
 import {
   assertMockGatewayEnabled, captureOrderPayment, getPaymentGateway,
@@ -133,7 +133,7 @@ commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
     const metadata = orgIds.length === 1 ? { organizationId: orgIds[0] } : undefined;
 
     const order = await Order.create({
-      data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, total, currency, metadata },
+      data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, total: total + calculateGstAmount(total), currency, metadata },
     });
     const orderItems = await Promise.all(entries.map((entry) =>
       OrderItem.create({
@@ -201,7 +201,7 @@ commerceRouter.post('/orders/tickets', requireAuth, async (req, res, next) => {
           userId: req.user.id,
           eventId,
           subtotal: total,
-          total,
+          total: total + calculateGstAmount(total),
           currency: pricing.currency,
           metadata,
         },

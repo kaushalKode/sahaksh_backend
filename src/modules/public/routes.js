@@ -26,7 +26,7 @@ import {
 } from '../../models/index.js';
 import { signRegistrationToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
+import { calculateGstAmount, resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
 import {
   normalizeUsername,
   parseAge,
@@ -769,7 +769,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
           userId: null,
           eventId,
           subtotal: total,
-          total,
+          total: total + calculateGstAmount(total),
           currency,
           metadata: { registrationIntentId: intentId, organizationId: organization.id, eventOrganizationId: eventOrganization.id },
         },
@@ -917,7 +917,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
             userId: user.id,
             eventId,
             subtotal: total,
-            total,
+            total: total + calculateGstAmount(total),
             currency,
             metadata: { organizationId: organization.id, eventOrganizationId: eventOrganization.id },
           },
@@ -968,7 +968,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
           userId: user.id,
           eventId,
           subtotal: total,
-          total,
+          total: total + calculateGstAmount(total),
           currency: ticketPricing.currency,
           metadata: {
             ticketHolderUserId: user.id,
@@ -1129,7 +1129,7 @@ publicRouter.post('/registrations', async (req, res, next) => {
     const pending = await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
-          orderNo: refNo('ORD'), userId: null, eventId, subtotal: total, total, currency,
+          orderNo: refNo('ORD'), userId: null, eventId, subtotal: total, total: total + calculateGstAmount(total), currency,
           metadata: { registrationIntentId: intentId, ...(organization ? { organizationId: organization.id } : {}), ...(eventOrganization ? { eventOrganizationId: eventOrganization.id } : {}) },
         },
       });
@@ -1152,7 +1152,7 @@ publicRouter.post('/registrations', async (req, res, next) => {
         }
       } else {
         for (let i = 0; i < ticketQuantity; i++) {
-          items.push(await tx.orderItem.create({ data: { orderId: order.id, eventId, type: 'TICKET', description: `${event.name} — Visitor Ticket`, quantity: 1, unitAmount: ticketPricing.amount, totalAmount: ticketPricing.amount, currency: ticketPricing.currency } }));
+          items.push(await tx.orderItem.create({ data: { orderId: order.id, eventId, type: 'TICKET', description: `${event.name} ï¿½ Visitor Ticket`, quantity: 1, unitAmount: ticketPricing.amount, totalAmount: ticketPricing.amount, currency: ticketPricing.currency } }));
         }
       }
       return { intent, order, items };
