@@ -3,9 +3,11 @@ import bcrypt from "bcryptjs";
 import crypto from 'node:crypto';
 import {
   OrganizationMember,
+  Organization,
   Participant,
   User,
   Role,
+  RegistrationIntent,
   UserRole,
   WhatsAppOtp,
   EmailVerification,
@@ -26,6 +28,18 @@ import {
 export const authRouter = Router();
 
 const normalizeEmail = (email) => String(email ?? '').trim().toLowerCase();
+
+authRouter.get('/username-availability', async (req, res, next) => {
+  try {
+    const username = normalizeUsername(req.query.username);
+    if (!username) throw new AppError('Username is required', 422);
+    const [existing, pending] = await Promise.all([
+      User.findUnique({ where: { username }, select: { id: true } }),
+      RegistrationIntent.findFirst({ where: { username, status: 'PENDING', expiresAt: { gt: new Date() } }, select: { id: true } }),
+    ]);
+    res.json({ username, available: !existing && !pending });
+  } catch (error) { next(error); }
+});
 
 authRouter.post('/email/request-code', async (req, res, next) => {
   try {
@@ -108,7 +122,11 @@ authRouter.post("/register", async (req, res, next) => {
       avatarUrl,
       bio,
       role = "VISITOR",
-      phoneVerificationId,
+      registrationSource = 'SELF',
+      gymCode,
+      referralCode,
+      fitnessIndustryRelated = false,
+      fitnessIndustryRole,
       emailVerificationId,
     } = req.body;
     if (!password || password.length < 8 || !name || (!email && !phone))
@@ -122,13 +140,35 @@ authRouter.post("/register", async (req, res, next) => {
         422,
       );
 
+    const source = String(registrationSource).toUpperCase();
+    if (!['SELF', 'GYM', 'USER_REFERRAL'].includes(source)) throw new AppError('registrationSource must be SELF, GYM, or USER_REFERRAL', 422);
+    if (source === 'GYM' && !gymCode) throw new AppError('gymCode is required for gym registration', 422);
+    if (source === 'USER_REFERRAL' && !referralCode) throw new AppError('referralCode is required for user referral registration', 422);
+    if (source !== 'GYM' && gymCode) throw new AppError('gymCode is only valid for GYM registration', 422);
+    if (source !== 'USER_REFERRAL' && referralCode) throw new AppError('referralCode is only valid for USER_REFERRAL registration', 422);
+    if (typeof fitnessIndustryRelated !== 'boolean') throw new AppError('fitnessIndustryRelated must be a boolean', 422);
+    const cleanFitnessRole = fitnessIndustryRole ? String(fitnessIndustryRole).toUpperCase() : null;
+    if (fitnessIndustryRelated && !['GYM_OWNER', 'TRAINER', 'COACH', 'OTHER'].includes(cleanFitnessRole)) {
+      throw new AppError('fitnessIndustryRole is required and must be GYM_OWNER, TRAINER, COACH, or OTHER', 422);
+    }
+    if (!fitnessIndustryRelated && fitnessIndustryRole) throw new AppError('fitnessIndustryRole requires fitnessIndustryRelated=true', 422);
+    const gym = source === 'GYM'
+      ? await Organization.findFirst({ where: { inviteCode: String(gymCode).trim().toUpperCase(), status: 'ACTIVE' } })
+      : null;
+    if (source === 'GYM' && !gym) throw new AppError('Active gym not found for this code', 404);
+    const referrer = source === 'USER_REFERRAL'
+      ? await User.findFirst({ where: { referralCode: String(referralCode).trim().toUpperCase(), status: 'ACTIVE' } })
+      : null;
+    if (source === 'USER_REFERRAL' && !referrer) throw new AppError('Active user not found for this referral code', 404);
+
     const cleanUsername = normalizeUsername(username);
+    if (cleanUsername && await User.findUnique({ where: { username: cleanUsername }, select: { id: true } })) {
+      throw new AppError('Username is already taken', 409);
+    }
     const cleanAge = parseAge(age);
     const cleanWeight = parseWeight(weight);
     const cleanAvatar = parseAvatarUrl(avatarUrl);
     const cleanBio = parseBio(bio);
-
-    let verifiedPhone = null;
     let verifiedEmail = null;
     if (email) {
       const verification = await EmailVerification.findUnique({ where: { id: String(emailVerificationId ?? '') } });
@@ -136,13 +176,6 @@ authRouter.post("/register", async (req, res, next) => {
         throw new AppError('Email verification is required before creating a profile', 422);
       }
       verifiedEmail = verification;
-    }
-    if (phone) {
-      const otp = await WhatsAppOtp.findUnique({ where: { id: String(phoneVerificationId ?? '') } });
-      if (!otp || otp.phone !== String(phone).trim() || !otp.verifiedAt || otp.consumedAt || otp.expiresAt <= new Date()) {
-        throw new AppError('WhatsApp phone verification is required before creating a profile', 422);
-      }
-      verifiedPhone = otp;
     }
 
     const roleDoc = await Role.findUnique({ where: { code: role } });
@@ -164,22 +197,6 @@ authRouter.post("/register", async (req, res, next) => {
           throw new AppError('Email verification is required before creating a profile', 422);
         }
       }
-      if (verifiedPhone) {
-        const consumed = await tx.whatsAppOtp.updateMany({
-          where: {
-            id: verifiedPhone.id,
-            phone: String(phone).trim(),
-            verifiedAt: { not: null },
-            consumedAt: null,
-            expiresAt: { gt: new Date() },
-          },
-          data: { consumedAt: new Date() },
-        });
-        if (consumed.count !== 1) {
-          throw new AppError('WhatsApp phone verification is required before creating a profile', 422);
-        }
-      }
-
       const createdUser = await tx.user.create({
         data: {
           email: email ? normalizeEmail(email) : undefined,
@@ -190,9 +207,15 @@ authRouter.post("/register", async (req, res, next) => {
           weight: cleanWeight,
           avatarUrl: cleanAvatar,
           bio: cleanBio,
+          referralCode: crypto.randomBytes(6).toString('hex').toUpperCase(),
+          registrationSource: source,
+          referredByUserId: referrer?.id,
+          fitnessIndustryRole: cleanFitnessRole,
           passwordHash: await bcrypt.hash(password, 12),
         },
       });
+
+      if (gym) await tx.organizationMember.create({ data: { organizationId: gym.id, userId: createdUser.id, status: 'ACTIVE' } });
 
       await tx.userRole.create({
         data: { userId: createdUser.id, roleId: roleDoc.id, scopeType: "GLOBAL" },
@@ -211,7 +234,7 @@ authRouter.post("/register", async (req, res, next) => {
     void notifyOnboarding(user, role).catch((error) => console.error('[notifications] onboarding failed:', error));
     res
       .status(201)
-      .json({ user: publicUserFields(user), token: signToken(user) });
+      .json({ user: publicUserFields(user), referral: { code: user.referralCode, link: `/register?referralCode=${user.referralCode}` }, token: signToken(user) });
   } catch (error) {
     next(error);
   }

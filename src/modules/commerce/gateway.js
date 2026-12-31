@@ -43,12 +43,16 @@ async function materializeRegistrationIntent(tx, order) {
       weight: intent.weight,
       avatarUrl: intent.avatarUrl,
       bio: intent.bio,
+      referralCode: crypto.randomBytes(6).toString('hex').toUpperCase(),
+      registrationSource: intent.registrationSource ?? 'GYM',
+      referredByUserId: intent.referredByUserId ?? undefined,
+      fitnessIndustryRole: intent.fitnessIndustryRole ?? null,
       passwordHash: intent.passwordHash,
       status: 'ACTIVE',
     },
   });
   await tx.userRole.create({ data: { userId: user.id, roleId: role.id, scopeType: 'GLOBAL' } });
-  await tx.organizationMember.create({ data: { organizationId: intent.organizationId, userId: user.id, status: 'ACTIVE' } });
+  if (intent.organizationId) await tx.organizationMember.create({ data: { organizationId: intent.organizationId, userId: user.id, status: 'ACTIVE' } });
 
   let participant = null;
   let registration = null;
@@ -93,7 +97,7 @@ async function materializeRegistrationIntent(tx, order) {
       actorUserId: user.id,
       entityType: intent.role === 'PARTICIPANT' ? 'EventRegistration' : 'Order',
       entityId: intent.role === 'PARTICIPANT' ? registration.id : order.id,
-      action: intent.role === 'PARTICIPANT' ? 'ORG_LINK_PARTICIPANT_SELF_REGISTERED' : 'ORG_LINK_VISITOR_SELF_REGISTERED',
+      action: intent.role === 'PARTICIPANT' ? 'PAID_PARTICIPANT_REGISTERED' : 'PAID_VISITOR_REGISTERED',
       afterJson: { userId: user.id, organizationId: intent.organizationId, orderId: order.id },
     },
   });
@@ -161,6 +165,7 @@ async function confirmParticipantEntries(tx, order, competitionItems) {
   });
 
   for (const registration of registrations) {
+    if (!registration.eventOrganizationId) continue;
     const eventOrganization = await tx.eventOrganization.findUnique({ where: { id: registration.eventOrganizationId } });
     if (!eventOrganization || eventOrganization.status !== 'APPROVED') continue;
     const existing = await tx.commission.findFirst({

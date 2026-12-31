@@ -570,26 +570,7 @@ managementRouter.delete('/events/:eventId/admins/:userId', requireAuth, allowRol
 
 managementRouter.post('/events/:eventId/attendees', requireAuth, async (req, res, next) => {
   try {
-    const { eventId } = req.params;
-    const { role, organizationId, name, email, phone, password, username } = req.body;
-    if (!['PARTICIPANT', 'VISITOR'].includes(role)) throw new AppError('role must be PARTICIPANT or VISITOR', 422);
-    if (!hasRole(req, 'EVENT_ADMIN', 'EVENT', eventId)) throw new AppError('Insufficient permission', 403);
-    if (typeof name !== 'string' || !name.trim() || typeof password !== 'string' || password.length < 8 || (!email && !phone)) throw new AppError('Name, contact and an 8-character password are required', 422);
-    const [eventOrganization, roleDoc] = await Promise.all([
-      EventOrganization.findFirst({ where: { eventId, organizationId, status: 'APPROVED' }, select: { id: true } }),
-      Role.findUnique({ where: { code: role } }),
-    ]);
-    if (!eventOrganization) throw new AppError('Approved event organization not found', 404);
-    if (!roleDoc) throw new AppError('System roles have not been seeded', 503);
-    const passwordHash = await bcrypt.hash(password, 12);
-    const result = await prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({ data: { name: name.trim(), email: email ? String(email).trim().toLowerCase() : null, phone: phone ? String(phone).trim() : null, username: normalizeUsername(username), passwordHash } });
-      await tx.userRole.create({ data: { userId: user.id, roleId: roleDoc.id, scopeType: 'GLOBAL' } });
-      await tx.organizationMember.create({ data: { userId: user.id, organizationId, status: 'ACTIVE' } });
-      const participant = role === 'PARTICIPANT' ? await tx.participant.create({ data: { userId: user.id, displayName: user.name } }) : null;
-      await tx.auditLog.create({ data: { actorUserId: req.user.id, entityType: 'User', entityId: user.id, action: 'EVENT_ATTENDEE_CREATED', afterJson: { eventId, organizationId, role } } });
-      return { user: publicUserFields(user), participant };
-    });
-    res.status(201).json(result);
+    if (!hasRole(req, 'EVENT_ADMIN', 'EVENT', req.params.eventId)) throw new AppError('Insufficient permission', 403);
+    throw new AppError('Participant and visitor accounts must use event registration checkout so payment and QR tickets are handled together.', 409);
   } catch (error) { next(error); }
 });

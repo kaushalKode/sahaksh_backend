@@ -105,6 +105,9 @@ export function publicUserFields(user) {
     facebookUrl: user.facebookUrl ?? null,
     instagramUrl: user.instagramUrl ?? null,
     whatsappNumber: user.whatsappNumber ?? null,
+    referralCode: user.referralCode ?? null,
+    registrationSource: user.registrationSource ?? 'SELF',
+    fitnessIndustryRole: user.fitnessIndustryRole ?? null,
     status: user.status,
   };
 }

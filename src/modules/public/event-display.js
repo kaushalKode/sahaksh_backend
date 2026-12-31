@@ -50,7 +50,7 @@ eventDisplayRouter.get('/public/events/:slug/event-day', async (req, res, next) 
       const participant = entry.eventRegistration.participant;
       const live = audienceMap.get(`${participant.id}:${entry.competitionId}:LIVE_SCORE`);
       const support = audienceMap.get(`${participant.id}:${entry.competitionId}:PRE_EVENT_SUPPORT`);
-      return { entryId: entry.id, competition: entry.competition, category: entry.category, participant, organization: entry.eventRegistration.eventOrganization.organization, ...(settings.showScores ? { judgeResult: visible ? { score: r.score, rank: r.rank, points: r.points, status: r.status, updatedAt: r.updatedAt } : null, liveAudienceScore: { average: live?._avg.voteValue ?? null, total: live?._sum.voteValue ?? 0, count: live?._count._all ?? 0 }, supportCount: support?._count._all ?? 0 } : {}) };
+      return { entryId: entry.id, competition: entry.competition, category: entry.category, participant, organization: entry.eventRegistration.eventOrganization?.organization ?? null, ...(settings.showScores ? { judgeResult: visible ? { score: r.score, rank: r.rank, points: r.points, status: r.status, updatedAt: r.updatedAt } : null, liveAudienceScore: { average: live?._avg.voteValue ?? null, total: live?._sum.voteValue ?? 0, count: live?._count._all ?? 0 }, supportCount: support?._count._all ?? 0 } : {}) };
     });
     const { displaySettings, ...publicEvent } = event;
     res.json({ event: publicEvent, settings, generatedAt: new Date(), ...(settings.showCompetitions ? { competitions } : {}), ...(settings.showParticipants || settings.showScores ? { entries: rows } : {}), ...(settings.showActivities ? { activities } : {}) });

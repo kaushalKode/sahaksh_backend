@@ -7,7 +7,7 @@ import {
 } from '../../models/index.js';
 import { hasRole, requireAuth } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { resolveEventPrice } from '../../shared/pricing.js';
+import { resolveCompetitionEntryPrices } from '../../shared/pricing.js';
 import {
   generateInviteCode,
   normalizeUsername,
@@ -272,6 +272,9 @@ organizationUsersRouter.post('/:organizationId/users', requireAuth, async (req, 
       throw new AppError('Organization users must be PARTICIPANT or VISITOR accounts', 422);
 
     const cleanUsername = normalizeUsername(username);
+    if (cleanUsername && await User.findUnique({ where: { username: cleanUsername }, select: { id: true } })) {
+      throw new AppError('Username is already taken', 409);
+    }
     const cleanAge = parseAge(age);
     const cleanWeight = parseWeight(weight);
     const cleanAvatar = parseAvatarUrl(avatarUrl);
@@ -369,6 +372,10 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
       });
       resolvedCategories.push(cat);
     }
+    const resolvedPrices = await resolveCompetitionEntryPrices({
+      eventId,
+      entries: competitionEntries.map((entry, index) => ({ ...entry, categoryId: resolvedCategories[index]?.id ?? null })),
+    });
 
     // Use a Prisma transaction (MySQL InnoDB supports it natively)
     const result = await prisma.$transaction(async (tx) => {
@@ -395,8 +402,7 @@ organizationUsersRouter.post('/:organizationId/event-registrations', requireAuth
         const requested = competitionEntries[i];
         const resolvedCat = resolvedCategories[i];
         const categoryId = resolvedCat?.id ?? null;
-        const chargeType = i === 0 ? 'EVENT_REGISTRATION' : 'COMPETITION_ENTRY';
-        const pricing = await resolveEventPrice({ eventId, competitionId: requested.competitionId, categoryId, chargeType });
+        const pricing = resolvedPrices[i];
         const entry = await tx.registrationCompetition.create({
           data: {
             eventRegistrationId: registration.id,

@@ -45,6 +45,40 @@ function parseSocialUrl(value, field) {
 
 const siteSocialFields = ['facebookUrl', 'instagramUrl', 'youtubeUrl'];
 
+coreRouter.get('/users/me/referrals', requireAuth, async (req, res, next) => {
+  try {
+    const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+    const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new AppError('limit must be a whole number between 1 and 100', 422);
+    if (!Number.isInteger(offset) || offset < 0) throw new AppError('offset must be a non-negative whole number', 422);
+
+    const where = { referredByUserId: req.user.id };
+    const [total, referrals] = await Promise.all([
+      User.count({ where }),
+      User.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: offset,
+        take: limit,
+        select: {
+          id: true,
+          name: true,
+          username: true,
+          registrationSource: true,
+          fitnessIndustryRole: true,
+          createdAt: true,
+          roles: { where: { scopeType: 'GLOBAL' }, select: { role: { select: { code: true } } } },
+        },
+      }),
+    ]);
+
+    res.json({
+      referrals: referrals.map(({ roles, ...user }) => ({ ...user, roles: roles.map((assignment) => assignment.role.code) })),
+      pagination: { limit, offset, total },
+    });
+  } catch (error) { next(error); }
+});
+
 async function mustParticipantAccess(req, participantId) {
   const participant = await Participant.findUnique({ where: { id: participantId } });
   if (!participant) throw new AppError('Participant not found', 404);

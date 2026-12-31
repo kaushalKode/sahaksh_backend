@@ -17,6 +17,7 @@ import {
   OrganizationMember,
   Participant,
   RegistrationCompetition,
+  RegistrationIntent,
   Result, SiteSettings, Sponsor,
   User,
   UserRole,
@@ -25,7 +26,7 @@ import {
 } from '../../models/index.js';
 import { signRegistrationToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { resolveEventPrice } from '../../shared/pricing.js';
+import { resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
 import {
   normalizeUsername,
   parseAge,
@@ -186,7 +187,7 @@ publicRouter.get('/events/:slug/leaderboard', async (req, res, next) => {
                 id: true,
                 displayName: true,
                 weight: true,
-                user: { select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, facebookUrl: true, instagramUrl: true, whatsappNumber: true } },
+                user: { select: { id: true, name: true, username: true, age: true, weight: true, avatarUrl: true, facebookUrl: true, instagramUrl: true, whatsappNumber: true, registrationSource: true, referredBy: { select: { id: true, name: true, username: true } } } },
               },
             },
           },
@@ -217,6 +218,7 @@ publicRouter.get('/events/:slug/leaderboard', async (req, res, next) => {
     const liveMap = new Map(liveRows.map((row) => [`${row.participantId}:${row.competitionId}`, { total: Number(row.total), count: Number(row.count) }]));
     const participantBoard = new Map();
     const gymBoard = new Map();
+    const referralGroups = new Map();
     for (const entry of filteredEntries) {
       const participant = entry.eventRegistration?.participant;
       const organization = entry.eventRegistration?.eventOrganization?.organization;
@@ -237,7 +239,19 @@ publicRouter.get('/events/:slug/leaderboard', async (req, res, next) => {
         current.liveScoreTotal += live.total; current.liveVoteCount += live.count;
         participantBoard.set(participant.id, current);
       }
-      if (organization?.id) {
+      const isUserReferral = participant?.user?.registrationSource === 'USER_REFERRAL' && participant.user.referredBy?.id;
+      if (isUserReferral) {
+        const referrer = participant.user.referredBy;
+        const current = referralGroups.get(referrer.id) ?? {
+          groupId: `referral-${referrer.id}`, referrerUserId: referrer.id,
+          name: `${referrer.name}'s referral group`, referralUsername: referrer.username ?? null,
+          score: 0, points: 0, votes: 0, participants: new Set(), liveScoreTotal: 0, liveVoteCount: 0,
+        };
+        current.score += score; current.points += points; current.votes += supportVotes;
+        current.liveScoreTotal += live.total; current.liveVoteCount += live.count;
+        current.participants.add(participant.id);
+        referralGroups.set(referrer.id, current);
+      } else if (organization?.id) {
         const current = gymBoard.get(organization.id) ?? {
           organizationId: organization.id, name: organization.name, slug: organization.slug,
           logoUrl: organization.logoUrl ?? null, score: 0, points: 0, votes: 0, participants: new Set(), liveScoreTotal: 0, liveVoteCount: 0,
@@ -249,7 +263,10 @@ publicRouter.get('/events/:slug/leaderboard', async (req, res, next) => {
       }
     }
     const participantLeaderboard = [...participantBoard.values()].sort((a, b) => b.points - a.points || b.votes - a.votes || b.score - a.score);
-    const gymLeaderboard = [...gymBoard.values()].map((row) => ({ ...row, participants: row.participants.size })).sort((a, b) => b.points - a.points || b.votes - a.votes || b.score - a.score);
+    const gymLeaderboard = [
+      ...[...gymBoard.values()].map((row) => ({ ...row, participants: row.participants.size, groupType: 'GYM' })),
+      ...[...referralGroups.values()].filter((row) => row.participants.size >= 5).map((row) => ({ ...row, participants: row.participants.size, groupType: 'USER_REFERRAL' })),
+    ].sort((a, b) => b.points - a.points || b.votes - a.votes || b.score - a.score);
     const categoryLeaderboards = event.competitions
       .filter((comp) => !competitionId || comp.id === String(competitionId))
       .map((comp) => {
@@ -623,6 +640,8 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       weight,
       avatarUrl,
       bio,
+      fitnessIndustryRelated = false,
+      fitnessIndustryRole,
       eventId,
       competitionIds,
       competitionEntries,
@@ -637,6 +656,10 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       throw new AppError('Name, contact (email or phone), and an 8-character password are required', 422);
     }
     if (!eventId) throw new AppError('eventId is required', 422);
+    if (typeof fitnessIndustryRelated !== 'boolean') throw new AppError('fitnessIndustryRelated must be a boolean', 422);
+    const cleanFitnessRole = fitnessIndustryRole ? String(fitnessIndustryRole).toUpperCase() : null;
+    if (fitnessIndustryRelated && !['GYM_OWNER', 'TRAINER', 'COACH', 'OTHER'].includes(cleanFitnessRole)) throw new AppError('fitnessIndustryRole is required and must be GYM_OWNER, TRAINER, COACH, or OTHER', 422);
+    if (!fitnessIndustryRelated && fitnessIndustryRole) throw new AppError('fitnessIndustryRole requires fitnessIndustryRelated=true', 422);
 
     let verifiedEmail = null;
     if (email) {
@@ -653,16 +676,15 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
     const cleanAvatar = parseAvatarUrl(avatarUrl);
     const cleanBio = parseBio(bio);
 
-    const existingAccount = await User.findFirst({
-      where: {
-        OR: [
-          ...(email ? [{ email: String(email).trim().toLowerCase() }] : []),
-          ...(phone ? [{ phone: String(phone).trim() }] : []),
-          ...(cleanUsername ? [{ username: cleanUsername }] : []),
-        ],
-      },
-    });
-    if (existingAccount) throw new AppError('An account with this email, phone, or username already exists', 409);
+    if (await User.findUnique({ where: { username: cleanUsername }, select: { id: true } })) {
+      throw new AppError('Username is already taken', 409);
+    }
+    if (email && await User.findFirst({ where: { email: String(email).trim().toLowerCase() }, select: { id: true } })) {
+      throw new AppError('Email is already registered', 409);
+    }
+    if (phone && await User.findFirst({ where: { phone: String(phone).trim() }, select: { id: true } })) {
+      throw new AppError('Phone number is already registered', 409);
+    }
 
     const [event, eventOrganization] = await Promise.all([
       Event.findUnique({ where: { id: eventId } }),
@@ -723,17 +745,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
         });
         normalizedEntries.push({ ...entry, categoryId: resolvedCat?.id ?? null });
       }
-      for (let i = 0; i < normalizedEntries.length; i++) {
-        const reqEntry = normalizedEntries[i];
-        const chargeType = i === 0 ? 'EVENT_REGISTRATION' : 'COMPETITION_ENTRY';
-        const pricing = await resolveEventPrice({
-          eventId,
-          competitionId: reqEntry.competitionId,
-          categoryId: reqEntry.categoryId ?? null,
-          chargeType,
-        });
-        resolvedEntryPrices.push(pricing);
-      }
+      resolvedEntryPrices = await resolveCompetitionEntryPrices({ eventId, entries: normalizedEntries });
     } else {
       ticketQty = Number(quantity);
       if (!Number.isInteger(ticketQty) || ticketQty < 1 || ticketQty > 20) {
@@ -779,6 +791,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
           weight: cleanWeight,
           avatarUrl: cleanAvatar,
           bio: cleanBio,
+          fitnessIndustryRole: cleanFitnessRole,
           quantity: ticketQty,
           emailVerificationId: verifiedEmail?.id ?? null,
           competitionEntries: role === 'PARTICIPANT'
@@ -1020,5 +1033,136 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       items: txResult.items,
     });
     */
+  } catch (error) { next(error); }
+});
+
+// Unified self/referral signup: create the account and its event entry only after checkout capture.
+publicRouter.post('/registrations', async (req, res, next) => {
+  try {
+    const {
+      role = 'PARTICIPANT', name, username, email, phone, password, age, weight, avatarUrl, bio,
+      registrationSource = 'SELF', gymCode, referralCode, eventId, competitionIds, quantity = 1,
+      emailVerificationId, fitnessIndustryRelated = false, fitnessIndustryRole,
+    } = req.body;
+    const source = String(registrationSource).toUpperCase();
+    if (!['PARTICIPANT', 'VISITOR'].includes(role)) throw new AppError('Role must be PARTICIPANT or VISITOR', 422);
+    if (!['SELF', 'GYM', 'USER_REFERRAL'].includes(source)) throw new AppError('Invalid registration source', 422);
+    if (!name || !String(name).trim() || !password || String(password).length < 8 || (!email && !phone)) {
+      throw new AppError('Name, contact (email or phone), and an 8-character password are required', 422);
+    }
+    if (!eventId) throw new AppError('Select an event before continuing', 422);
+    if (source === 'GYM' && !gymCode) throw new AppError('Gym referral code is required', 422);
+    if (source !== 'GYM' && gymCode) throw new AppError('Gym code is only valid for gym referrals', 422);
+    if (source === 'USER_REFERRAL' && !referralCode) throw new AppError('User referral code is required', 422);
+    if (typeof fitnessIndustryRelated !== 'boolean') throw new AppError('fitnessIndustryRelated must be a boolean', 422);
+    const cleanFitnessRole = fitnessIndustryRole ? String(fitnessIndustryRole).toUpperCase() : null;
+    if (fitnessIndustryRelated && !['GYM_OWNER', 'TRAINER', 'COACH', 'OTHER'].includes(cleanFitnessRole)) throw new AppError('A valid fitness-industry role is required', 422);
+    if (!fitnessIndustryRelated && fitnessIndustryRole) throw new AppError('fitnessIndustryRole requires fitnessIndustryRelated=true', 422);
+    if (source !== 'USER_REFERRAL' && referralCode) throw new AppError('User referral code is only valid for user referrals', 422);
+
+    const cleanUsername = normalizeUsername(username);
+    if (!cleanUsername) throw new AppError('Unique username is required', 422);
+    const cleanAge = parseAge(age, { required: true });
+    const cleanWeight = parseWeight(weight, { required: true });
+    const cleanAvatar = parseAvatarUrl(avatarUrl);
+    const cleanBio = parseBio(bio);
+    const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
+    const normalizedPhone = phone ? String(phone).trim() : null;
+
+    if (email) {
+      const verification = await EmailVerification.findUnique({ where: { id: String(emailVerificationId ?? '') } });
+      if (!verification || verification.email !== normalizedEmail || !verification.verifiedAt || verification.consumedAt || verification.expiresAt <= new Date()) {
+        throw new AppError('Email verification is required before registration and payment', 422);
+      }
+    }
+    if (await User.findUnique({ where: { username: cleanUsername }, select: { id: true } })) throw new AppError('Username is already taken', 409);
+    if (normalizedEmail && await User.findUnique({ where: { email: normalizedEmail }, select: { id: true } })) throw new AppError('Email is already registered', 409);
+    if (normalizedPhone && await User.findUnique({ where: { phone: normalizedPhone }, select: { id: true } })) throw new AppError('Phone number is already registered', 409);
+    const activeIntent = await RegistrationIntent.findFirst({ where: { username: cleanUsername, status: 'PENDING', expiresAt: { gt: new Date() } }, select: { id: true } });
+    if (activeIntent) throw new AppError('Username is already reserved by a pending checkout', 409);
+
+    const organization = source === 'GYM' ? await findActiveOrganizationByCodeOrSlug(gymCode) : null;
+    const referrer = source === 'USER_REFERRAL'
+      ? await User.findFirst({ where: { referralCode: String(referralCode).trim().toUpperCase(), status: 'ACTIVE' }, select: { id: true } })
+      : null;
+    if (source === 'USER_REFERRAL' && !referrer) throw new AppError('Active user not found for this referral code', 404);
+
+    const event = await Event.findUnique({ where: { id: eventId }, include: { competitions: { where: { status: { not: 'CANCELLED' } } } } });
+    if (!event || !['PUBLISHED', 'LIVE'].includes(event.status)) throw new AppError('Event is not open for registration', 422);
+    let eventOrganization = null;
+    if (organization) {
+      eventOrganization = await EventOrganization.findFirst({ where: { eventId, organizationId: organization.id, status: 'APPROVED' } });
+      if (!eventOrganization) throw new AppError('This organization is not approved for the selected event', 422);
+    }
+
+    const cleanRole = String(role).toUpperCase();
+    let competitionEntries = [];
+    let prices = [];
+    let ticketPricing = null;
+    let ticketQuantity = 1;
+    if (cleanRole === 'PARTICIPANT') {
+      const now = new Date();
+      if (!event.registrationStart || !event.registrationEnd || now < event.registrationStart || now > event.registrationEnd || now <= event.startAt) {
+        throw new AppError('Participant registration is closed', 422);
+      }
+      if (!Array.isArray(competitionIds) || !competitionIds.length) throw new AppError('Select at least one competition to register', 422);
+      const uniqueIds = new Set(competitionIds.map(String));
+      if (uniqueIds.size !== competitionIds.length) throw new AppError('Each competition can be selected only once', 422);
+      const competitions = await Competition.findMany({ where: { id: { in: [...uniqueIds] }, eventId, status: { not: 'CANCELLED' } } });
+      if (competitions.length !== uniqueIds.size) throw new AppError('One or more competitions are unavailable for this event', 422);
+      const competitionById = new Map(competitions.map((competition) => [competition.id, competition]));
+      for (const competitionId of uniqueIds) {
+        const resolvedCategory = await resolveCategoryForWeight({ competitionId, competitionName: competitionById.get(competitionId)?.name, weight: cleanWeight });
+        competitionEntries.push({ competitionId, categoryId: resolvedCategory?.id ?? null });
+      }
+      prices = await resolveCompetitionEntryPrices({ eventId, entries: competitionEntries });
+    } else {
+      ticketQuantity = Number(quantity);
+      if (!Number.isInteger(ticketQuantity) || ticketQuantity < 1 || ticketQuantity > 20) throw new AppError('Ticket quantity must be between 1 and 20', 422);
+      ticketPricing = await resolveEventPrice({ eventId, chargeType: 'TICKET' });
+    }
+
+    const total = cleanRole === 'PARTICIPANT' ? prices.reduce((sum, price) => sum + price.amount, 0) : ticketPricing.amount * ticketQuantity;
+    const currency = cleanRole === 'PARTICIPANT' ? prices[0]?.currency ?? 'INR' : ticketPricing.currency;
+    const passwordHash = await bcrypt.hash(String(password), 12);
+    const intentId = crypto.randomUUID();
+    const pending = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          orderNo: refNo('ORD'), userId: null, eventId, subtotal: total, total, currency,
+          metadata: { registrationIntentId: intentId, ...(organization ? { organizationId: organization.id } : {}), ...(eventOrganization ? { eventOrganizationId: eventOrganization.id } : {}) },
+        },
+      });
+      const intent = await tx.registrationIntent.create({
+        data: {
+          id: intentId, role: cleanRole, organizationId: organization?.id ?? null, eventId,
+          eventOrganizationId: eventOrganization?.id ?? null, orderId: order.id, name: String(name).trim(),
+          username: cleanUsername, email: normalizedEmail, phone: normalizedPhone, passwordHash,
+          age: cleanAge, weight: cleanWeight, avatarUrl: cleanAvatar, bio: cleanBio, fitnessIndustryRole: cleanFitnessRole,
+          registrationSource: source, referredByUserId: referrer?.id ?? null,
+          quantity: ticketQuantity, emailVerificationId: emailVerificationId ?? null,
+          competitionEntries: cleanRole === 'PARTICIPANT' ? competitionEntries.map((entry, index) => ({ ...entry, entryFee: prices[index].amount, currency: prices[index].currency })) : undefined,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        },
+      });
+      const items = [];
+      if (cleanRole === 'PARTICIPANT') {
+        for (let i = 0; i < competitionEntries.length; i++) {
+          items.push(await tx.orderItem.create({ data: { orderId: order.id, eventId, type: 'COMPETITION_ENTRY', description: 'Competition entry', quantity: 1, unitAmount: prices[i].amount, totalAmount: prices[i].amount, currency: prices[i].currency } }));
+        }
+      } else {
+        for (let i = 0; i < ticketQuantity; i++) {
+          items.push(await tx.orderItem.create({ data: { orderId: order.id, eventId, type: 'TICKET', description: `${event.name} — Visitor Ticket`, quantity: 1, unitAmount: ticketPricing.amount, totalAmount: ticketPricing.amount, currency: ticketPricing.currency } }));
+        }
+      }
+      return { intent, order, items };
+    });
+    const registrationToken = signRegistrationToken(pending.intent);
+    res.status(201).json({
+      user: { name: pending.intent.name, username: pending.intent.username, email: pending.intent.email, phone: pending.intent.phone, age: pending.intent.age, weight: pending.intent.weight },
+      registrationToken, token: registrationToken, membership: null, participant: null,
+      organization: organization ? { id: organization.id, name: organization.name, slug: organization.slug, inviteCode: organization.inviteCode } : null,
+      eventOrganization, registration: null, competitionEntries: [], order: pending.order, items: pending.items,
+    });
   } catch (error) { next(error); }
 });

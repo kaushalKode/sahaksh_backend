@@ -19,7 +19,19 @@ export function errorHandler(error, _req, res, _next) {
     return res.status(422).json({ message: 'Validation failed', details: isProduction ? undefined : error.message });
   }
   if (error?.code === 11000 || error?.code === 'P2002') {
-    return res.status(409).json({ message: 'Duplicate record', details: isProduction ? undefined : (error.meta ?? error.keyValue) });
+    const duplicateFields = Array.isArray(error.meta?.target)
+      ? error.meta.target.join(' ').toLowerCase()
+      : typeof error.meta?.target === 'string'
+        ? error.meta.target.toLowerCase()
+        : Object.keys(error.keyValue ?? {}).join(' ').toLowerCase();
+    const message = duplicateFields.includes('username')
+      ? 'Username is already taken'
+      : duplicateFields.includes('email')
+        ? 'Email is already registered'
+        : duplicateFields.includes('phone')
+          ? 'Phone number is already registered'
+          : 'Duplicate record';
+    return res.status(409).json({ message, details: isProduction ? undefined : (error.meta ?? error.keyValue) });
   }
   if (error?.code === 'P2025') {
     return res.status(404).json({ message: 'Record not found', details: isProduction ? undefined : error.meta });
