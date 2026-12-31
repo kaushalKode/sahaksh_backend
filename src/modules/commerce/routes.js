@@ -14,7 +14,7 @@ import {
   recordFailedPayment, refNo,
 } from './gateway.js';
 import { createRazorpayOrder, verifyRazorpaySignature } from './razorpay.js';
-import { notifyRefundProcessed } from '../../services/notifications.js';
+import { notifyRefundProcessed, notifyRegistrationStatus } from '../../services/notifications.js';
 
 export const commerceRouter = Router();
 
@@ -489,10 +489,11 @@ commerceRouter.post('/refunds/:refundId/process', requireAuth, async (req, res, 
         where: { eventRegistrationId: refundedEntry.eventRegistrationId, status: { in: ['PENDING', 'CONFIRMED'] } },
       });
       if (!activeRegEntries) {
-        await EventRegistration.update({
+        const updatedRegistration = await EventRegistration.update({
           where: { id: refundedEntry.eventRegistrationId },
           data: { status: 'REFUNDED' },
         });
+        void notifyRegistrationStatus(updatedRegistration.id, updatedRegistration.status).catch((error) => console.error('[notifications] registration refund status failed:', error));
         await Ticket.updateMany({
           where: { eventRegistrationId: refundedEntry.eventRegistrationId },
           data: { status: 'REFUNDED' },

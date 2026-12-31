@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { prisma } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../shared/errors.js';
-import { notifyOnboarding, notifyPaymentCaptured } from '../../services/notifications.js';
+import { notifyOnboarding, notifyPaymentCaptured, notifyPaymentFailed } from '../../services/notifications.js';
 
 export const refNo = (prefix) => `${prefix}-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 const generateQrToken = () => crypto.randomBytes(32).toString('base64url');
@@ -335,7 +335,7 @@ export async function captureOrderPayment(orderId, { provider, providerPaymentId
 }
 
 export async function recordFailedPayment(orderId, { provider, providerPaymentId, rawWebhook = null }) {
-  return prisma.$transaction(async (tx) => {
+  const payment = await prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({ where: { id: orderId } });
     if (!order) throw new AppError('Order not found', 404);
     if (order.status !== 'PENDING') throw new AppError('Only pending orders can record a failed payment', 422);
@@ -363,4 +363,6 @@ export async function recordFailedPayment(orderId, { provider, providerPaymentId
       },
     });
   });
+  void notifyPaymentFailed(orderId).catch((error) => console.error('[notifications] payment failed email:', error));
+  return payment;
 }

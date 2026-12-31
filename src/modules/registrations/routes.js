@@ -9,6 +9,7 @@ import { AppError } from '../../shared/errors.js';
 import { resolveEventPrice } from '../../shared/pricing.js';
 import { resolveCategoryForWeight } from '../../shared/categories.js';
 import { parseWeight } from '../../shared/users.js';
+import { notifyRegistrationStatus } from '../../services/notifications.js';
 
 export const registrationRouter = Router({ mergeParams: true });
 const registrationNo = () => `REG-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -166,7 +167,11 @@ registrationRouter.patch('/:registrationId', requireAuth, async (req, res, next)
       });
       if (!eoExists) throw new AppError('Approved event organization not found', 422);
     }
-    res.json(await EventRegistration.update({ where: { id: registration.id }, data }));
+    const updated = await EventRegistration.update({ where: { id: registration.id }, data });
+    if (data.status && data.status !== registration.status) {
+      void notifyRegistrationStatus(updated.id, updated.status).catch((error) => console.error('[notifications] registration status failed:', error));
+    }
+    res.json(updated);
   } catch (error) { next(error); }
 });
 
