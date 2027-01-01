@@ -26,7 +26,7 @@ import {
 } from '../../models/index.js';
 import { signRegistrationToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { calculateGstAmount, resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
+import { applyDiscountCoupon, calculateGstAmount, resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
 import {
   normalizeUsername,
   parseAge,
@@ -647,6 +647,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       competitionEntries,
       quantity = 1,
       emailVerificationId,
+      couponCode,
     } = req.body;
 
     if (!['PARTICIPANT', 'VISITOR'].includes(role)) {
@@ -762,6 +763,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       ? resolvedEntryPrices.reduce((sum, pricing) => sum + pricing.amount, 0)
       : ticketPricing.amount * ticketQty;
     const currency = role === 'PARTICIPANT' ? (resolvedEntryPrices[0]?.currency ?? 'INR') : ticketPricing.currency;
+    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency });
     const pendingResult = await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
@@ -769,7 +771,9 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
           userId: null,
           eventId,
           subtotal: total,
-          total: total + calculateGstAmount(total),
+          discount: coupon.discount,
+          couponCode: coupon.couponCode,
+          total: coupon.subtotal + calculateGstAmount(coupon.subtotal),
           currency,
           metadata: { registrationIntentId: intentId, organizationId: organization.id, eventOrganizationId: eventOrganization.id },
         },
@@ -1042,7 +1046,7 @@ publicRouter.post('/registrations', async (req, res, next) => {
     const {
       role = 'PARTICIPANT', name, username, email, phone, password, age, weight, avatarUrl, bio,
       registrationSource = 'SELF', gymCode, referralCode, eventId, competitionIds, quantity = 1,
-      emailVerificationId, fitnessIndustryRelated = false, fitnessIndustryRole,
+      emailVerificationId, fitnessIndustryRelated = false, fitnessIndustryRole, couponCode,
     } = req.body;
     const source = String(registrationSource).toUpperCase();
     if (!['PARTICIPANT', 'VISITOR'].includes(role)) throw new AppError('Role must be PARTICIPANT or VISITOR', 422);
@@ -1124,12 +1128,14 @@ publicRouter.post('/registrations', async (req, res, next) => {
 
     const total = cleanRole === 'PARTICIPANT' ? prices.reduce((sum, price) => sum + price.amount, 0) : ticketPricing.amount * ticketQuantity;
     const currency = cleanRole === 'PARTICIPANT' ? prices[0]?.currency ?? 'INR' : ticketPricing.currency;
+    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency });
     const passwordHash = await bcrypt.hash(String(password), 12);
     const intentId = crypto.randomUUID();
     const pending = await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
-          orderNo: refNo('ORD'), userId: null, eventId, subtotal: total, total: total + calculateGstAmount(total), currency,
+          orderNo: refNo('ORD'), userId: null, eventId, subtotal: total, discount: coupon.discount, couponCode: coupon.couponCode,
+          total: coupon.subtotal + calculateGstAmount(coupon.subtotal), currency,
           metadata: { registrationIntentId: intentId, ...(organization ? { organizationId: organization.id } : {}), ...(eventOrganization ? { eventOrganizationId: eventOrganization.id } : {}) },
         },
       });

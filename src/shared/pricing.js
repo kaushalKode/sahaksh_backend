@@ -1,10 +1,29 @@
-import { EventPricing } from '../models/index.js';
+import { DiscountCoupon, EventPricing } from '../models/index.js';
 import { AppError } from './errors.js';
 
 export const GST_RATE_PERCENT = 18;
 
 export function calculateGstAmount(subtotal) {
   return Math.round(Number(subtotal) * GST_RATE_PERCENT) / 100;
+}
+
+export async function applyDiscountCoupon({ couponCode, subtotal, currency = 'INR' }) {
+  const baseAmount = Math.round(Number(subtotal) * 100) / 100;
+  if (!couponCode) return { subtotal: baseAmount, discount: 0, couponCode: null };
+
+  const code = String(couponCode).trim().toUpperCase();
+  const coupon = await DiscountCoupon.findUnique({ where: { code } });
+  const now = new Date();
+  if (!coupon || !coupon.isActive || now < coupon.startsAt || now >= coupon.endsAt) {
+    throw new AppError('Coupon is invalid or outside its active period', 422);
+  }
+  if (currency !== 'INR') throw new AppError('Coupons are currently available for INR orders only', 422);
+
+  const rawDiscount = coupon.type === 'PERCENT'
+    ? baseAmount * Number(coupon.value) / 100
+    : Number(coupon.value);
+  const discount = Math.min(baseAmount, Math.round(rawDiscount * 100) / 100);
+  return { subtotal: Math.round((baseAmount - discount) * 100) / 100, discount, couponCode: coupon.code };
 }
 
 

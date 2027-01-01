@@ -27,6 +27,7 @@ export const Competition             = prisma.competition;
 export const Category                = prisma.category;
 export const RegistrationCompetition = prisma.registrationCompetition;
 export const EventPricing            = prisma.eventPricing;
+export const DiscountCoupon          = prisma.discountCoupon;
 export const Order                   = prisma.order;
 export const OrderItem               = prisma.orderItem;
 export const Payment                 = prisma.payment;
@@ -46,7 +47,7 @@ export const AuditLog                = prisma.auditLog;
 export const ALL_MODELS = {
   User, SiteSettings, WhatsAppOtp, Sponsor, Task, Role, UserRole, Organization, OrganizationMember,
   Event, EventOrganization, RegistrationIntent, Participant, EventRegistration, EmailVerification,
-  Competition, Category, RegistrationCompetition, EventPricing,
+  Competition, Category, RegistrationCompetition, EventPricing, DiscountCoupon,
   Order, OrderItem, Payment, Refund, Ticket, Checkin,
   Result, ResultAttempt, Vote, Comment, Commission, Media, MediaLike, MediaComment, AuditLog,
 };

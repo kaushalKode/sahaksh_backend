@@ -7,7 +7,7 @@ import {
 } from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth, signToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
-import { calculateGstAmount, resolveEventPrice } from '../../shared/pricing.js';
+import { applyDiscountCoupon, calculateGstAmount, resolveEventPrice } from '../../shared/pricing.js';
 import { env } from '../../config/env.js';
 import {
   assertMockGatewayEnabled, captureOrderPayment, getPaymentGateway,
@@ -90,7 +90,7 @@ async function reverseCommission(commission) {
 
 commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
   try {
-    const { eventId, registrationCompetitionIds } = req.body;
+    const { eventId, registrationCompetitionIds, couponCode } = req.body;
     const items = registrationCompetitionIds;
     if (!Array.isArray(items) || !items.length) throw new AppError('Order needs at least one item', 422);
     const entries = await RegistrationCompetition.findMany({
@@ -129,11 +129,12 @@ commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
     const currencies = [...new Set(entries.map((e) => e.currency))];
     if (currencies.length !== 1) throw new AppError('All competition entries in an order must have the same currency', 422);
     const currency = currencies[0];
+    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency });
     const orgIds = [...new Set(owned.map((r) => r.eventOrganization.organizationId))];
     const metadata = orgIds.length === 1 ? { organizationId: orgIds[0] } : undefined;
 
     const order = await Order.create({
-      data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, total: total + calculateGstAmount(total), currency, metadata },
+      data: { orderNo: refNo('ORD'), userId: req.user.id, eventId, subtotal: total, discount: coupon.discount, couponCode: coupon.couponCode, total: coupon.subtotal + calculateGstAmount(coupon.subtotal), currency, metadata },
     });
     const orderItems = await Promise.all(entries.map((entry) =>
       OrderItem.create({
@@ -157,7 +158,7 @@ commerceRouter.post('/orders', requireAuth, async (req, res, next) => {
 
 commerceRouter.post('/orders/tickets', requireAuth, async (req, res, next) => {
   try {
-    const { eventId, quantity = 1, eventOrganizationId: requestedEventOrgId, visitorUserId } = req.body;
+    const { eventId, quantity = 1, eventOrganizationId: requestedEventOrgId, visitorUserId, couponCode } = req.body;
     if (!eventId) throw new AppError('eventId is required', 422);
     const qty = Number(quantity);
     if (!Number.isInteger(qty) || qty < 1 || qty > 20)
@@ -188,6 +189,7 @@ commerceRouter.post('/orders/tickets', requireAuth, async (req, res, next) => {
     const pricing = await resolveEventPrice({ eventId, chargeType: 'TICKET' });
     const eventOrganization = await resolveVisitorAttribution(eventId, holderUserId, requestedEventOrgId);
     const total = pricing.amount * qty;
+    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency: pricing.currency });
 
     const metadata = {
       ticketHolderUserId: holderUserId,
@@ -201,7 +203,9 @@ commerceRouter.post('/orders/tickets', requireAuth, async (req, res, next) => {
           userId: req.user.id,
           eventId,
           subtotal: total,
-          total: total + calculateGstAmount(total),
+          discount: coupon.discount,
+          couponCode: coupon.couponCode,
+          total: coupon.subtotal + calculateGstAmount(coupon.subtotal),
           currency: pricing.currency,
           metadata,
         },

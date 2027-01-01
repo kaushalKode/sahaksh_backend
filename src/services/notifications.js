@@ -31,6 +31,8 @@ async function brandingFooter() {
     settings?.facebookUrl && `Facebook: ${settings.facebookUrl}`,
     settings?.instagramUrl && `Instagram: ${settings.instagramUrl}`,
     settings?.youtubeUrl && `YouTube: ${settings.youtubeUrl}`,
+    'Instagram: https://www.instagram.com/sahaksh_league/',
+    'LinkedIn: https://www.linkedin.com/company/sahaksh-league',
   ].filter(Boolean);
   const text = `\n\n— Sahaksh League\nPresented by LAKHAN MACHINE TOOLS\n${links.join('\n')}`;
   const html = `<hr><p><strong>Sahaksh League</strong><br>Presented by LAKHAN MACHINE TOOLS</p>${links.length ? `<p>${links.map((link) => `<a href="${escapeHtml(String(link).split(': ').slice(1).join(': '))}">${escapeHtml(String(link).split(': ')[0])}</a>`).join(' · ')}</p>` : ''}`;

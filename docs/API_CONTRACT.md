@@ -7,6 +7,13 @@
 **Format:** JSON  
 **Current status:** implemented routes only.
 
+## Discount coupons
+
+- Owner: `GET /api/v1/coupons` lists coupons.
+- Owner: `POST /api/v1/coupons` creates `{ code, type, value, startsAt, endsAt }`. `type` is `PERCENT` or `FLAT`; percentage values range from greater than 0 through 100. Both dates are required and `endsAt` must be later than `startsAt`.
+- Owner: `PATCH /api/v1/coupons/:couponId` enables or disables a coupon with `{ isActive }`.
+- Pass `couponCode` to `POST /api/v1/orders`, `POST /api/v1/orders/tickets`, `POST /api/v1/registrations`, or `POST /api/v1/organizations/:codeOrSlug/register`. The discount is applied to the pre-GST subtotal, then GST is calculated on the reduced amount. Coupons currently apply to INR orders.
+
 ## Conventions
 
 - Protected endpoints require `Authorization: Bearer <JWT>`.

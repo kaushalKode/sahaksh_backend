@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  AuditLog, Competition, Event, EventOrganization, Organization, OrganizationMember,
+  AuditLog, Competition, DiscountCoupon, Event, EventOrganization, Organization, OrganizationMember,
   Participant, Role, Sponsor, User, UserRole, prisma,
 } from '../../models/index.js';
 import { allowRoles, hasRole, requireAuth } from '../../shared/auth.js';
@@ -21,6 +21,41 @@ const pick = (body, fields) => Object.fromEntries(Object.entries(body).filter(([
 const sponsorFields = ['name', 'logoUrl', 'contact', 'url', 'contactPerson', 'instagramUrl', 'youtubeUrl', 'facebookUrl', 'sortOrder', 'isActive'];
 const userProfileFields = ['name', 'email', 'phone', 'username', 'age', 'weight', 'avatarUrl', 'bio', 'status'];
 const uploadDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../uploads');
+
+managementRouter.get('/coupons', requireAuth, allowRoles('OWNER'), async (_req, res, next) => {
+  try {
+    res.json(await DiscountCoupon.findMany({ orderBy: { createdAt: 'desc' } }));
+  } catch (error) { next(error); }
+});
+
+managementRouter.post('/coupons', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    const code = String(req.body.code ?? '').trim().toUpperCase();
+    const type = String(req.body.type ?? '').toUpperCase();
+    const value = Number(req.body.value);
+    const startsAt = parseDateInput(req.body.startsAt, 'startsAt', { required: true });
+    const endsAt = parseDateInput(req.body.endsAt, 'endsAt', { required: true });
+    if (!/^[A-Z0-9_-]{3,40}$/.test(code)) throw new AppError('code must be 3–40 letters, numbers, underscores, or hyphens', 422);
+    if (!['PERCENT', 'FLAT'].includes(type)) throw new AppError('type must be PERCENT or FLAT', 422);
+    if (!Number.isFinite(value) || value <= 0 || (type === 'PERCENT' && value > 100)) {
+      throw new AppError(type === 'PERCENT' ? 'Percentage value must be greater than 0 and at most 100' : 'Flat amount must be greater than 0', 422);
+    }
+    if (endsAt <= startsAt) throw new AppError('endsAt must be after startsAt', 422);
+    const coupon = await DiscountCoupon.create({
+      data: { code, type, value, startsAt, endsAt, createdBy: req.user.id },
+    });
+    res.status(201).json(coupon);
+  } catch (error) { next(error); }
+});
+
+managementRouter.patch('/coupons/:couponId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
+  try {
+    if (typeof req.body.isActive !== 'boolean') throw new AppError('isActive must be a boolean', 422);
+    const existing = await DiscountCoupon.findUnique({ where: { id: req.params.couponId } });
+    if (!existing) throw new AppError('Coupon not found', 404);
+    res.json(await DiscountCoupon.update({ where: { id: existing.id }, data: { isActive: req.body.isActive } }));
+  } catch (error) { next(error); }
+});
 
 const ownerUserSelect = {
   id: true,
