@@ -763,7 +763,7 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
       ? resolvedEntryPrices.reduce((sum, pricing) => sum + pricing.amount, 0)
       : ticketPricing.amount * ticketQty;
     const currency = role === 'PARTICIPANT' ? (resolvedEntryPrices[0]?.currency ?? 'INR') : ticketPricing.currency;
-    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency });
+    const coupon = await applyDiscountCoupon({ couponCode, organizationId: organization.id, subtotal: total, currency });
     const pendingResult = await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
@@ -1128,7 +1128,12 @@ publicRouter.post('/registrations', async (req, res, next) => {
 
     const total = cleanRole === 'PARTICIPANT' ? prices.reduce((sum, price) => sum + price.amount, 0) : ticketPricing.amount * ticketQuantity;
     const currency = cleanRole === 'PARTICIPANT' ? prices[0]?.currency ?? 'INR' : ticketPricing.currency;
-    const coupon = await applyDiscountCoupon({ couponCode, subtotal: total, currency });
+    const coupon = await applyDiscountCoupon({
+      couponCode,
+      organizationId: source === 'GYM' ? organization?.id ?? null : null,
+      subtotal: total,
+      currency,
+    });
     const passwordHash = await bcrypt.hash(String(password), 12);
     const intentId = crypto.randomUUID();
     const pending = await prisma.$transaction(async (tx) => {

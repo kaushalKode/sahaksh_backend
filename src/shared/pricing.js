@@ -7,16 +7,21 @@ export function calculateGstAmount(subtotal) {
   return Math.round(Number(subtotal) * GST_RATE_PERCENT) / 100;
 }
 
-export async function applyDiscountCoupon({ couponCode, subtotal, currency = 'INR' }) {
+export async function applyDiscountCoupon({ couponCode, organizationId = null, subtotal, currency = 'INR' }) {
   const baseAmount = Math.round(Number(subtotal) * 100) / 100;
-  if (!couponCode) return { subtotal: baseAmount, discount: 0, couponCode: null };
-
-  const code = String(couponCode).trim().toUpperCase();
-  const coupon = await DiscountCoupon.findUnique({ where: { code } });
   const now = new Date();
-  if (!coupon || !coupon.isActive || now < coupon.startsAt || now >= coupon.endsAt) {
-    throw new AppError('Coupon is invalid or outside its active period', 422);
+  let coupon = organizationId ? await DiscountCoupon.findUnique({ where: { organizationId } }) : null;
+  if (!coupon || !coupon.isActive || now < coupon.startsAt || now >= coupon.endsAt) coupon = null;
+  if (!coupon && couponCode) {
+    const code = String(couponCode).trim().toUpperCase();
+    const requestedCoupon = await DiscountCoupon.findUnique({ where: { code } });
+    if (!requestedCoupon || (requestedCoupon.organizationId && requestedCoupon.organizationId !== organizationId)
+      || !requestedCoupon.isActive || now < requestedCoupon.startsAt || now >= requestedCoupon.endsAt) {
+      throw new AppError('Coupon is invalid or outside its active period', 422);
+    }
+    coupon = requestedCoupon;
   }
+  if (!coupon) return { subtotal: baseAmount, discount: 0, couponCode: null };
   if (currency !== 'INR') throw new AppError('Coupons are currently available for INR orders only', 422);
 
   const rawDiscount = coupon.type === 'PERCENT'

@@ -237,6 +237,7 @@ model Organization {
   eventOrganizations  EventOrganization[]
   registrationIntents RegistrationIntent[]
   media               Media[]
+  referralDiscount    DiscountCoupon?
 
   @@map("organizations")
 }
@@ -612,6 +613,7 @@ model EventPricing {
 model DiscountCoupon {
   id        String     @id @default(uuid()) @db.VarChar(36)
   code      String     @unique @db.VarChar(40)
+  organizationId String? @unique @db.VarChar(36)
   type      CouponType
   value     Float
   startsAt  DateTime
@@ -622,6 +624,7 @@ model DiscountCoupon {
   updatedAt DateTime   @updatedAt
 
   creator User @relation(fields: [createdBy], references: [id])
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([isActive, startsAt, endsAt])
   @@map("discount_coupons")

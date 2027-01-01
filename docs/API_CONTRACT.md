@@ -9,10 +9,11 @@
 
 ## Discount coupons
 
-- Owner: `GET /api/v1/coupons` lists coupons.
-- Owner: `POST /api/v1/coupons` creates `{ code, type, value, startsAt, endsAt }`. `type` is `PERCENT` or `FLAT`; percentage values range from greater than 0 through 100. Both dates are required and `endsAt` must be later than `startsAt`.
-- Owner: `PATCH /api/v1/coupons/:couponId` enables or disables a coupon with `{ isActive }`.
+- Owner: `GET /api/v1/coupons` lists coupons, including the linked gym when present.
+- Owner: `POST /api/v1/coupons` creates `{ code, type, value, startsAt, endsAt, organizationId? }`. `type` is `PERCENT` or `FLAT`; percentage values range from greater than 0 through 100. Both dates are required and `endsAt` must be later than `startsAt`. Setting `organizationId` to a gym makes the coupon that gym's single auto-applied referral discount.
+- Owner: `PATCH /api/v1/coupons/:couponId` can enable/disable a coupon with `{ isActive }` or update its `code`, `type`, `value`, `startsAt`, and `endsAt` fields.
 - Pass `couponCode` to `POST /api/v1/orders`, `POST /api/v1/orders/tickets`, `POST /api/v1/registrations`, or `POST /api/v1/organizations/:codeOrSlug/register`. The discount is applied to the pre-GST subtotal, then GST is calculated on the reduced amount. Coupons currently apply to INR orders.
+- Gym registration through `POST /api/v1/organizations/:codeOrSlug/register` or `POST /api/v1/registrations` with `registrationSource: GYM` automatically applies the active, in-period coupon linked to that gym. A gym referral discount takes precedence over a submitted coupon code; if no active gym offer exists, a normal coupon can still be used.
 
 ## Conventions
 

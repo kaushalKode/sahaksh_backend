@@ -24,7 +24,7 @@ const uploadDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 managementRouter.get('/coupons', requireAuth, allowRoles('OWNER'), async (_req, res, next) => {
   try {
-    res.json(await DiscountCoupon.findMany({ orderBy: { createdAt: 'desc' } }));
+    res.json(await DiscountCoupon.findMany({ include: { organization: { select: { id: true, name: true, slug: true, inviteCode: true } } }, orderBy: { createdAt: 'desc' } }));
   } catch (error) { next(error); }
 });
 
@@ -35,14 +35,22 @@ managementRouter.post('/coupons', requireAuth, allowRoles('OWNER'), async (req, 
     const value = Number(req.body.value);
     const startsAt = parseDateInput(req.body.startsAt, 'startsAt', { required: true });
     const endsAt = parseDateInput(req.body.endsAt, 'endsAt', { required: true });
+    const organizationId = req.body.organizationId ? String(req.body.organizationId) : null;
     if (!/^[A-Z0-9_-]{3,40}$/.test(code)) throw new AppError('code must be 3–40 letters, numbers, underscores, or hyphens', 422);
     if (!['PERCENT', 'FLAT'].includes(type)) throw new AppError('type must be PERCENT or FLAT', 422);
     if (!Number.isFinite(value) || value <= 0 || (type === 'PERCENT' && value > 100)) {
       throw new AppError(type === 'PERCENT' ? 'Percentage value must be greater than 0 and at most 100' : 'Flat amount must be greater than 0', 422);
     }
     if (endsAt <= startsAt) throw new AppError('endsAt must be after startsAt', 422);
+    if (organizationId) {
+      const organization = await Organization.findUnique({ where: { id: organizationId } });
+      if (!organization || organization.type !== 'GYM') throw new AppError('organizationId must identify an existing gym', 422);
+      if (await DiscountCoupon.findUnique({ where: { organizationId }, select: { id: true } })) {
+        throw new AppError('This gym already has a referral discount; update its existing coupon', 409);
+      }
+    }
     const coupon = await DiscountCoupon.create({
-      data: { code, type, value, startsAt, endsAt, createdBy: req.user.id },
+      data: { code, type, value, startsAt, endsAt, organizationId, createdBy: req.user.id },
     });
     res.status(201).json(coupon);
   } catch (error) { next(error); }
@@ -50,10 +58,36 @@ managementRouter.post('/coupons', requireAuth, allowRoles('OWNER'), async (req, 
 
 managementRouter.patch('/coupons/:couponId', requireAuth, allowRoles('OWNER'), async (req, res, next) => {
   try {
-    if (typeof req.body.isActive !== 'boolean') throw new AppError('isActive must be a boolean', 422);
     const existing = await DiscountCoupon.findUnique({ where: { id: req.params.couponId } });
     if (!existing) throw new AppError('Coupon not found', 404);
-    res.json(await DiscountCoupon.update({ where: { id: existing.id }, data: { isActive: req.body.isActive } }));
+    const data = {};
+    if ('isActive' in req.body) {
+      if (typeof req.body.isActive !== 'boolean') throw new AppError('isActive must be a boolean', 422);
+      data.isActive = req.body.isActive;
+    }
+    if ('code' in req.body) {
+      data.code = String(req.body.code ?? '').trim().toUpperCase();
+      if (!/^[A-Z0-9_-]{3,40}$/.test(data.code)) throw new AppError('code must be 3–40 letters, numbers, underscores, or hyphens', 422);
+    }
+    if ('type' in req.body) {
+      data.type = String(req.body.type ?? '').toUpperCase();
+      if (!['PERCENT', 'FLAT'].includes(data.type)) throw new AppError('type must be PERCENT or FLAT', 422);
+    }
+    if ('value' in req.body) data.value = Number(req.body.value);
+    const type = data.type ?? existing.type;
+    const value = data.value ?? Number(existing.value);
+    if ('type' in req.body || 'value' in req.body) {
+      if (!Number.isFinite(value) || value <= 0 || (type === 'PERCENT' && value > 100)) {
+        throw new AppError(type === 'PERCENT' ? 'Percentage value must be greater than 0 and at most 100' : 'Flat amount must be greater than 0', 422);
+      }
+    }
+    if ('startsAt' in req.body) data.startsAt = parseDateInput(req.body.startsAt, 'startsAt', { required: true });
+    if ('endsAt' in req.body) data.endsAt = parseDateInput(req.body.endsAt, 'endsAt', { required: true });
+    const startsAt = data.startsAt ?? existing.startsAt;
+    const endsAt = data.endsAt ?? existing.endsAt;
+    if (endsAt <= startsAt) throw new AppError('endsAt must be after startsAt', 422);
+    if (!Object.keys(data).length) throw new AppError('Provide at least one coupon field to update', 422);
+    res.json(await DiscountCoupon.update({ where: { id: existing.id }, data }));
   } catch (error) { next(error); }
 });
 
