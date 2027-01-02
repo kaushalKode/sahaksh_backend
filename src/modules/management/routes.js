@@ -50,7 +50,7 @@ managementRouter.post('/coupons', requireAuth, allowRoles('OWNER'), async (req, 
       }
     }
     const coupon = await DiscountCoupon.create({
-      data: { code, type, value, startsAt, endsAt, organizationId, createdBy: req.user.id },
+      data: { code, type, value, startsAt, endsAt, organizationId, isActive: true, createdBy: req.user.id },
     });
     res.status(201).json(coupon);
   } catch (error) { next(error); }

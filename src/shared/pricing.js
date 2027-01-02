@@ -10,16 +10,25 @@ export function calculateGstAmount(subtotal) {
 export async function applyDiscountCoupon({ couponCode, organizationId = null, subtotal, currency = 'INR' }) {
   const baseAmount = Math.round(Number(subtotal) * 100) / 100;
   const now = new Date();
-  let coupon = organizationId ? await DiscountCoupon.findUnique({ where: { organizationId } }) : null;
-  if (!coupon || !coupon.isActive || now < coupon.startsAt || now >= coupon.endsAt) coupon = null;
-  if (!coupon && couponCode) {
-    const code = String(couponCode).trim().toUpperCase();
+  const code = String(couponCode ?? '').trim().toUpperCase();
+  let coupon = null;
+
+  // Explicit codes take precedence. Unscoped coupons are available to everyone.
+  if (code) {
     const requestedCoupon = await DiscountCoupon.findUnique({ where: { code } });
-    if (!requestedCoupon || (requestedCoupon.organizationId && requestedCoupon.organizationId !== organizationId)
-      || !requestedCoupon.isActive || now < requestedCoupon.startsAt || now >= requestedCoupon.endsAt) {
-      throw new AppError('Coupon is invalid or outside its active period', 422);
+    if (!requestedCoupon) throw new AppError('Coupon code was not found', 422);
+    if (requestedCoupon.organizationId && requestedCoupon.organizationId !== organizationId) {
+      throw new AppError('This coupon is only available to registrations through its gym', 422);
+    }
+    if (!requestedCoupon.isActive) throw new AppError('This coupon is disabled', 422);
+    if (now < requestedCoupon.startsAt || now >= requestedCoupon.endsAt) {
+      throw new AppError('This coupon is outside its active period', 422);
     }
     coupon = requestedCoupon;
+  } else if (organizationId) {
+    // Apply the gym offer automatically only when no explicit code was entered.
+    const gymCoupon = await DiscountCoupon.findUnique({ where: { organizationId } });
+    if (gymCoupon?.isActive && now >= gymCoupon.startsAt && now < gymCoupon.endsAt) coupon = gymCoupon;
   }
   if (!coupon) return { subtotal: baseAmount, discount: 0, couponCode: null };
   if (currency !== 'INR') throw new AppError('Coupons are currently available for INR orders only', 422);

@@ -24,6 +24,7 @@ import {
   Vote,
   prisma,
 } from '../../models/index.js';
+import { env } from '../../config/env.js';
 import { signRegistrationToken } from '../../shared/auth.js';
 import { AppError } from '../../shared/errors.js';
 import { applyDiscountCoupon, calculateGstAmount, resolveCompetitionEntryPrices, resolveEventPrice } from '../../shared/pricing.js';
@@ -1041,6 +1042,33 @@ publicRouter.post('/organizations/:codeOrSlug/register', async (req, res, next) 
 });
 
 // Unified self/referral signup: create the account and its event entry only after checkout capture.
+publicRouter.post('/coupons/validate', async (req, res, next) => {
+  try {
+    const code = String(req.body.couponCode ?? '').trim().toUpperCase();
+    const source = String(req.body.registrationSource ?? 'SELF').toUpperCase();
+    const gymCode = req.body.gymCode;
+    const currency = String(req.body.currency ?? 'INR').toUpperCase();
+    const subtotal = Number(req.body.subtotal ?? 0);
+    if (!code) throw new AppError('Enter a coupon code to check', 422);
+    if (!['SELF', 'GYM', 'USER_REFERRAL'].includes(source)) throw new AppError('Invalid registration source', 422);
+    if (source === 'GYM' && !gymCode) throw new AppError('Gym referral code is required', 422);
+    if (!Number.isFinite(subtotal) || subtotal < 0) throw new AppError('A valid subtotal is required to check this coupon', 422);
+
+    const organization = source === 'GYM' ? await findActiveOrganizationByCodeOrSlug(gymCode) : null;
+    const coupon = await applyDiscountCoupon({
+      couponCode: code,
+      organizationId: organization?.id ?? null,
+      subtotal,
+      currency,
+    });
+    const payableTotal = coupon.subtotal + calculateGstAmount(coupon.subtotal);
+    if (env.paymentProvider === 'RAZORPAY' && Math.round(payableTotal * 100) < 100) {
+      throw new AppError('The amount after discount must be at least INR 1.00 for Razorpay checkout', 422);
+    }
+    res.json({ valid: true, couponCode: coupon.couponCode, discount: coupon.discount, payableTotal, currency });
+  } catch (error) { next(error); }
+});
+// Unified self/referral signup: create the account and its event entry only after checkout capture.
 publicRouter.post('/registrations', async (req, res, next) => {
   try {
     const {
@@ -1134,6 +1162,10 @@ publicRouter.post('/registrations', async (req, res, next) => {
       subtotal: total,
       currency,
     });
+    const payableTotal = coupon.subtotal + calculateGstAmount(coupon.subtotal);
+    if (env.paymentProvider === 'RAZORPAY' && Math.round(payableTotal * 100) < 100) {
+      throw new AppError('The amount after discount must be at least INR 1.00 for Razorpay checkout', 422);
+    }
     const passwordHash = await bcrypt.hash(String(password), 12);
     const intentId = crypto.randomUUID();
     const pending = await prisma.$transaction(async (tx) => {
